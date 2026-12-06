@@ -1,0 +1,21 @@
+# Python bytecode / caches
+__pycache__/
+*.py[cod]
+
+# Virtual environments and secrets
+venv/
+.venv/
+.env
+
+# Generated scan reports (may contain target data)
+*.html
+*.json
+*.csv
+reports/
+
+# Study material
+AutoRecon_Study_Guide.pdf
+
+# Editors / IDEs
+.vscode/
+.idea/
