@@ -36,7 +36,11 @@ try:
 except ImportError:  # pragma: no cover - falls back to the socket module
     HAVE_DNSPYTHON = False
 
+from .http_utils import REQUEST_HEADERS, read_body
+
 USER_AGENT = "AutoRecon-CLI/1.2 (+authorized security testing)"
+PROBE_MAX_BODY = 65536         # decoded bytes read per probe (enough for <title>)
+PROBE_BODY_DEADLINE = 10.0     # total seconds allowed to read one probe body
 
 SOURCE_URLS = {
     "crt.sh": "https://crt.sh/?q=%25.{domain}&output=json",
@@ -238,12 +242,17 @@ def resolve_host(host: str, resolver) -> Dict[str, object]:
 
 
 def detect_wildcard(domain: str, resolver) -> Dict[str, object]:
-    """Resolve random labels; any answer means wildcard DNS."""
+    """Resolve random labels; any answer (A or CNAME) means wildcard DNS."""
     ips: Set[str] = set()
+    cnames: Set[str] = set()
     probes = [f"z9x8c7v6check{uuid.uuid4().hex[:8]}.{domain}" for _ in range(2)]
     for probe in probes:
-        ips.update(resolve_host(probe, resolver)["ips"])
-    return {"detected": bool(ips), "ips": sorted(ips), "probe": probes[0]}
+        info = resolve_host(probe, resolver)
+        ips.update(info["ips"])
+        if info["cname"]:
+            cnames.add(info["cname"])
+    return {"detected": bool(ips or cnames), "ips": sorted(ips), "cnames": sorted(cnames),
+            "probe": probes[0]}
 
 
 def load_wordlist(path: Optional[str]) -> List[str]:
@@ -281,9 +290,12 @@ def probe_http(host: str, timeout: float = 3.0) -> Dict[str, object]:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", urllib3.exceptions.InsecureRequestWarning)
                 resp = requests.get(url, timeout=timeout, verify=False, allow_redirects=False,
-                                    stream=True, headers={"User-Agent": USER_AGENT})
+                                    stream=True,
+                                    headers={"User-Agent": USER_AGENT, **REQUEST_HEADERS})
             try:
-                body = resp.raw.read(65536, decode_content=True) or b""
+                # Size- and time-bounded: a trickling or compressed body cannot
+                # pin a probe worker or blow up memory.
+                body, _ = read_body(resp, PROBE_MAX_BODY, PROBE_BODY_DEADLINE)
             except Exception:
                 body = b""
             finally:
@@ -326,7 +338,7 @@ def enumerate_subdomains(
     """
     say = on_status or (lambda _msg: None)
     result: Dict[str, object] = {
-        "sources": {}, "wildcard": {"detected": False, "ips": [], "probe": None},
+        "sources": {}, "wildcard": {"detected": False, "ips": [], "cnames": [], "probe": None},
         "bruteforce": {"enabled": bruteforce, "wordlist": wordlist or "built-in",
                        "words": 0, "found": 0, "wildcard_filtered": 0},
         "error": None, "total_found": 0, "total_resolved": 0, "subdomains": [],
@@ -354,13 +366,17 @@ def enumerate_subdomains(
         resolved = dict(zip(all_hosts, pool.map(lambda h: resolve_host(h, resolver), all_hosts)))
 
     wildcard_ips = set(result["wildcard"]["ips"])
+    wildcard_cnames = set(result["wildcard"].get("cnames") or [])
     records: List[Dict[str, object]] = []
     for host in all_hosts:
         dns_info = resolved[host]
         sources = set(candidates.get(host, set()))
         live = bool(dns_info["ips"])
-        on_wildcard = bool(wildcard_ips) and live and set(dns_info["ips"]) <= wildcard_ips
-        if host in brute_hosts and live:
+        on_wildcard = ((bool(wildcard_ips) and live and set(dns_info["ips"]) <= wildcard_ips)
+                       or (bool(dns_info["cname"]) and dns_info["cname"] in wildcard_cnames))
+        # A CNAME-only answer is a real DNS hit too: it is exactly the
+        # dangling-CNAME (subdomain takeover) case, so it must not be dropped.
+        if host in brute_hosts and (live or dns_info["cname"]):
             # A brute-force hit that only points at the wildcard is noise.
             if on_wildcard:
                 if not sources:

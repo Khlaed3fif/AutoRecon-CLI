@@ -7,13 +7,17 @@ TLS certificates, and checks for the presence of key security headers.
 
 from __future__ import annotations
 
+import time
 import warnings
 from typing import Dict, List, Optional
+from urllib.parse import urljoin
 
 import requests
 import urllib3
 
 USER_AGENT = "AutoRecon-CLI/1.0 (+authorized security testing)"
+MAX_REDIRECTS = 10
+FETCH_DEADLINE = 30.0          # total seconds for the whole redirect chain
 
 # Header name -> (severity if missing, short description of what it protects)
 SECURITY_HEADERS: Dict[str, Dict[str, str]] = {
@@ -44,6 +48,30 @@ SECURITY_HEADERS: Dict[str, Dict[str, str]] = {
 }
 
 
+def _follow(url: str, timeout: float, verify: bool) -> "requests.Response":
+    """
+    GET `url`, following redirects by hand, and return the final response.
+
+    Only the status line and headers are needed, so every response is
+    streamed and closed without reading its body: a huge, endless or
+    compressed body from the target can never be buffered in memory. The
+    whole redirect chain must also finish within FETCH_DEADLINE seconds.
+    """
+    stop_at = time.monotonic() + FETCH_DEADLINE
+    for _ in range(MAX_REDIRECTS + 1):
+        resp = requests.get(url, timeout=timeout, allow_redirects=False, stream=True,
+                            verify=verify, headers={"User-Agent": USER_AGENT})
+        resp.close()  # never read the body
+        location = resp.headers.get("Location")
+        if not (resp.is_redirect and location):
+            return resp
+        if time.monotonic() >= stop_at:
+            raise requests.exceptions.Timeout(
+                f"redirect chain exceeded the {FETCH_DEADLINE:.0f}s total deadline")
+        url = urljoin(resp.url, location)
+    raise requests.exceptions.TooManyRedirects(f"more than {MAX_REDIRECTS} redirects")
+
+
 def _fetch(url: str, timeout: int) -> Dict[str, object]:
     """
     GET a URL and return response metadata.
@@ -51,17 +79,15 @@ def _fetch(url: str, timeout: int) -> Dict[str, object]:
     On an SSL verification error the request is retried with verification
     disabled, and the problem is recorded rather than aborting the audit.
     """
-    session_kwargs = dict(timeout=timeout, allow_redirects=True,
-                          headers={"User-Agent": USER_AGENT})
     ssl_error: Optional[str] = None
     try:
-        resp = requests.get(url, **session_kwargs)
+        resp = _follow(url, timeout, verify=True)
     except requests.exceptions.SSLError as exc:
         ssl_error = f"SSL verification failed: {exc.__class__.__name__}"
         # Suppress the InsecureRequestWarning only for this deliberate retry.
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", urllib3.exceptions.InsecureRequestWarning)
-            resp = requests.get(url, verify=False, **session_kwargs)
+            resp = _follow(url, timeout, verify=False)
 
     return {
         "requested_url": url,

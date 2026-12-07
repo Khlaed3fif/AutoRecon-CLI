@@ -23,12 +23,14 @@ from __future__ import annotations
 import re
 import socket
 import ssl
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable, Dict, List, Optional, Tuple
 
 DEFAULT_PORTS = "21,22,25,53,80,110,143,443,445,3306,3389,8080,8443"
 DEFAULT_TIMEOUT = 1.5
 PASSIVE_READ_TIMEOUT = 0.8
+HTTP_PROBE_DEADLINE = 8.0      # total seconds to read the headers of one HEAD probe
 
 # Well-known service names for common ports.
 COMMON_SERVICES: Dict[int, str] = {
@@ -187,12 +189,18 @@ def _http_probe(ip: str, port: int, host: str, timeout: float, use_tls: bool) ->
     """Send HEAD / on a fresh connection and parse the response headers."""
     request = (f"HEAD / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: AutoRecon-CLI\r\n"
                "Accept: */*\r\nConnection: close\r\n\r\n").encode()
+    # Total deadline: each recv only bounds idle time, so a target trickling
+    # one byte just inside `timeout` could otherwise hold the probe for hours.
+    stop_at = time.monotonic() + HTTP_PROBE_DEADLINE
     try:
         with _connect(ip, port, timeout, host, use_tls) as sock:
             sock.sendall(request)
             data = b""
             while b"\r\n\r\n" not in data and len(data) < 8192:
-                chunk = _recv(sock, timeout, 4096)
+                remaining = stop_at - time.monotonic()
+                if remaining <= 0:
+                    break
+                chunk = _recv(sock, min(timeout, remaining), 4096)
                 if not chunk:
                     break
                 data += chunk

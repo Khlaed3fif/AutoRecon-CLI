@@ -30,6 +30,7 @@ from typing import Dict, List, Tuple
 try:
     from rich import box
     from rich.console import Console
+    from rich.markup import escape as _rich_escape
     from rich.panel import Panel
     from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
     from rich.table import Table
@@ -182,6 +183,18 @@ SOURCE_SHORT = {"crt.sh": "crt", "CertSpotter": "certspot", "AlienVault OTX": "o
                 "HackerTarget": "htarget", "bruteforce": "brute"}
 
 
+def _m(value) -> str:
+    """
+    Escape text for Rich markup.
+
+    Everything that comes from the scanned target or a third-party source
+    (banners, headers, titles, certificate fields, DNS records, error text)
+    must go through this before it is printed: otherwise '[red]' would
+    restyle the terminal and an unmatched '[/x]' would raise MarkupError.
+    """
+    return _rich_escape("" if value is None else str(value))
+
+
 def _http_style(code) -> str:
     if code is None:
         return "dim"
@@ -198,14 +211,14 @@ def run_subdomains(domain: str, wordlist: str = None, bruteforce: bool = True) -
     parts = []
     for name, info in result["sources"].items():
         if info["status"] == "ok":
-            parts.append(f"[green]✔[/green] {name} [bold]{info['count']}[/bold]")
+            parts.append(f"[green]✔[/green] {_m(name)} [bold]{info['count']}[/bold]")
         else:
-            parts.append(f"[red]✘[/red] {name} [dim]({info['error']})[/dim]")
+            parts.append(f"[red]✘[/red] {_m(name)} [dim]({_m(info['error'])})[/dim]")
     console.print("Sources: " + "  ".join(parts))
 
     bf = result["bruteforce"]
     if bf["enabled"]:
-        console.print(f"Brute-force: {bf['words']} word(s) from {bf['wordlist']}, "
+        console.print(f"Brute-force: {bf['words']} word(s) from {_m(bf['wordlist'])}, "
                       f"[bold]{bf['found']}[/bold] hit(s)"
                       + (f", [dim]{bf['wildcard_filtered']} wildcard false positive(s) dropped[/dim]"
                          if bf["wildcard_filtered"] else ""))
@@ -213,11 +226,12 @@ def run_subdomains(domain: str, wordlist: str = None, bruteforce: bool = True) -
         console.print("[dim]Brute-force skipped (--no-bruteforce).[/dim]")
     wc = result["wildcard"]
     if wc["detected"]:
-        console.print(f"[yellow]⚠ Wildcard DNS detected → {', '.join(wc['ips'])} "
-                      "(brute-force hits on these IPs are ignored)[/yellow]")
+        answers = ", ".join(list(wc["ips"]) + list(wc.get("cnames") or []))
+        console.print(f"[yellow]⚠ Wildcard DNS detected → {_m(answers)} "
+                      "(brute-force hits on these answers are ignored)[/yellow]")
 
     if result["error"]:
-        console.print(f"[red]✘ {result['error']}[/red]")
+        console.print(f"[red]✘ {_m(result['error'])}[/red]")
     if not result["subdomains"]:
         console.print("[yellow]No subdomains found.[/yellow]")
         return result
@@ -234,19 +248,19 @@ def run_subdomains(domain: str, wordlist: str = None, bruteforce: bool = True) -
         table.add_column("Source", style="dim", overflow="fold")
 
         for i, rec in enumerate(live, 1):
-            addr = ", ".join(rec["ips"][:2]) + (f" +{len(rec['ips']) - 2}" if len(rec["ips"]) > 2 else "")
+            addr = _m(", ".join(rec["ips"][:2])) + (f" +{len(rec['ips']) - 2}" if len(rec["ips"]) > 2 else "")
             if rec["cname"]:
-                addr += f"\n[cyan]→ {rec['cname']}[/cyan]"
+                addr += f"\n[cyan]→ {_m(rec['cname'])}[/cyan]"
             if rec.get("wildcard_match"):
                 addr += " [dim](wildcard)[/dim]"
             code = rec["http_status"]
             style = _http_style(code)
-            http_cell = f"[{style}]{code}[/{style}]" if code else "[dim]-[/dim]"
-            info = rec["title"] or ""
+            http_cell = f"[{style}]{_m(code)}[/{style}]" if code else "[dim]-[/dim]"
+            info = _m(rec["title"] or "")
             if rec["server"]:
-                info += ("\n" if info else "") + f"[dim]{rec['server']}[/dim]"
-            table.add_row(str(i), rec["subdomain"], addr, http_cell, info or "[dim]-[/dim]",
-                          ", ".join(SOURCE_SHORT.get(s, s) for s in rec["sources"]))
+                info += ("\n" if info else "") + f"[dim]{_m(rec['server'])}[/dim]"
+            table.add_row(str(i), _m(rec["subdomain"]), addr, http_cell, info or "[dim]-[/dim]",
+                          _m(", ".join(SOURCE_SHORT.get(s, s) for s in rec["sources"])))
         console.print(table)
 
     dangling = [r for r in dead if r.get("dangling_cname")]
@@ -254,8 +268,8 @@ def run_subdomains(domain: str, wordlist: str = None, bruteforce: bool = True) -
                   f"[green]{len(live)} live[/green], "
                   f"[dim]{len(dead)} unresolved (historical)[/dim].")
     for rec in dangling:
-        console.print(f"[bold yellow]⚠ Dangling CNAME:[/bold yellow] {rec['subdomain']} → "
-                      f"{rec['cname']} [dim](target does not resolve; check for subdomain takeover)[/dim]")
+        console.print(f"[bold yellow]⚠ Dangling CNAME:[/bold yellow] {_m(rec['subdomain'])} → "
+                      f"{_m(rec['cname'])} [dim](target does not resolve; check for subdomain takeover)[/dim]")
     return result
 
 
@@ -276,10 +290,10 @@ def run_port_scan(domain: str, ports: List[int], threads: int, timeout: float,
                             on_progress=lambda: progress.advance(task))
 
     if result["error"]:
-        console.print(f"[red]✘ {result['error']}[/red]")
+        console.print(f"[red]✘ {_m(result['error'])}[/red]")
         return result
 
-    console.print(f"Target: [bold]{domain}[/bold] ([cyan]{result['ip']}[/cyan]) - "
+    console.print(f"Target: [bold]{domain}[/bold] ([cyan]{_m(result['ip'])}[/cyan]) - "
                   f"{result['scanned']} port(s) scanned with {threads} thread(s)")
 
     compact = len(ports) > COMPACT_TABLE_THRESHOLD and not show_all
@@ -296,9 +310,9 @@ def run_port_scan(domain: str, ports: List[int], threads: int, timeout: float,
 
         for rec in rows:
             style = STATE_STYLES.get(rec["state"], "white")
-            table.add_row(f"{rec['port']}/tcp", f"[{style}]{rec['state']}[/{style}]",
-                          rec["service"], rec["banner"] or "[dim]-[/dim]",
-                          rec.get("banner_method") or "-")
+            table.add_row(f"{rec['port']}/tcp", f"[{style}]{_m(rec['state'])}[/{style}]",
+                          _m(rec["service"]), _m(rec["banner"]) or "[dim]-[/dim]",
+                          _m(rec.get("banner_method") or "-"))
         console.print(table)
 
     summary = (f"[bold green]{counts.get('open', 0)} open[/bold green], "
@@ -318,15 +332,15 @@ def run_headers_audit(domain: str) -> Dict[str, object]:
         result = audit_headers(domain)
 
     if result["status_code"] is None:
-        console.print(f"[red]✘ Could not fetch headers: {result['error']}[/red]")
+        console.print(f"[red]✘ Could not fetch headers: {_m(result['error'])}[/red]")
         return result
 
-    console.print(f"URL: [bold]{result['url']}[/bold] → {result['final_url']} "
-                  f"(HTTP {result['status_code']})")
+    console.print(f"URL: [bold]{_m(result['url'])}[/bold] → {_m(result['final_url'])} "
+                  f"(HTTP {_m(result['status_code'])})")
     if result["ssl_error"]:
-        console.print(f"[yellow]⚠ {result['ssl_error']} - continued without verification.[/yellow]")
+        console.print(f"[yellow]⚠ {_m(result['ssl_error'])} - continued without verification.[/yellow]")
     if result["error"]:
-        console.print(f"[yellow]⚠ {result['error']}[/yellow]")
+        console.print(f"[yellow]⚠ {_m(result['error'])}[/yellow]")
 
     table = Table(box=box.ROUNDED, header_style="bold magenta")
     table.add_column("Header", style="bold")
@@ -338,7 +352,7 @@ def run_headers_audit(domain: str) -> Dict[str, object]:
     missing = {m["header"]: m for m in result["missing"]}
     for header in SECURITY_HEADERS:  # keep a consistent order
         if header in present:
-            table.add_row(header, "[green]✔ present[/green]", "[dim]-[/dim]", present[header]["value"])
+            table.add_row(header, "[green]✔ present[/green]", "[dim]-[/dim]", _m(present[header]["value"]))
         else:
             sev = missing[header]["severity"]
             style = SEVERITY_STYLES[sev]
@@ -361,23 +375,24 @@ def run_ssl_dns(domain: str) -> Dict[str, object]:
     table.add_column("Field", style="bold")
     table.add_column("Value", overflow="fold", max_width=70)
     status_style = {"Valid": "green", "Expiring": "yellow", "Untrusted": "yellow",
-                    "Expired": "bold red", "Missing": "red"}.get(cert["status"], "white")
-    table.add_row("Status", f"[{status_style}]{cert['status']}[/{status_style}]")
+                    "Invalid": "yellow", "Expired": "bold red",
+                    "Missing": "red"}.get(cert["status"], "white")
+    table.add_row("Status", f"[{status_style}]{_m(cert['status'])}[/{status_style}]")
     if cert["issuer"] or cert["subject"]:
-        table.add_row("Subject", cert["subject"] or "-")
-        table.add_row("Issuer", cert["issuer"] or "-")
-        table.add_row("Expires", cert["expires"] or "-")
+        table.add_row("Subject", _m(cert["subject"] or "-"))
+        table.add_row("Issuer", _m(cert["issuer"] or "-"))
+        table.add_row("Expires", _m(cert["expires"] or "-"))
         days = cert["days_remaining"]
         table.add_row("Days remaining", "-" if days is None else str(days))
-        table.add_row("TLS version", cert["tls_version"] or "-")
+        table.add_row("TLS version", _m(cert["tls_version"] or "-"))
     if cert["verify_error"]:
-        table.add_row("Verification", f"[yellow]{cert['verify_error']}[/yellow]")
+        table.add_row("Verification", f"[yellow]{_m(cert['verify_error'])}[/yellow]")
     if cert["error"]:
-        table.add_row("Error", f"[red]{cert['error']}[/red]")
+        table.add_row("Error", f"[red]{_m(cert['error'])}[/red]")
     console.print(table)
 
     if result["dns"]["error"]:
-        console.print(f"[yellow]⚠ {result['dns']['error']}[/yellow]")
+        console.print(f"[yellow]⚠ {_m(result['dns']['error'])}[/yellow]")
 
     table = Table(box=box.ROUNDED, header_style="bold magenta", title="Findings", title_style="bold")
     table.add_column("Check", style="bold")
@@ -386,12 +401,12 @@ def run_ssl_dns(domain: str) -> Dict[str, object]:
     table.add_column("Record / Note", overflow="fold", max_width=70)
     for f in result["findings"]:
         style = SEVERITY_STYLES.get(f["severity"], "white")
-        detail = f["detail"]
+        detail = _m(f["detail"])
         key = {"SPF record": "spf", "DMARC policy": "dmarc"}.get(f["check"])
         record = (result["dns"].get(key) or {}).get("record") if key else None
         if record:
-            detail = f"[cyan]{record}[/cyan]\n[dim]{detail}[/dim]"
-        table.add_row(f["check"], f["status"], f"[{style}]{f['severity']}[/{style}]", detail)
+            detail = f"[cyan]{_m(record)}[/cyan]\n[dim]{detail}[/dim]"
+        table.add_row(_m(f["check"]), _m(f["status"]), f"[{style}]{_m(f['severity'])}[/{style}]", detail)
     console.print(table)
     return result
 
@@ -411,7 +426,7 @@ def run_path_scan(domain: str, base_url: str = None, wordlist: str = None,
     try:
         total = len(load_path_wordlist(wordlist))
     except OSError as exc:
-        console.print(f"[red]✘ Could not read path wordlist: {exc}[/red]")
+        console.print(f"[red]✘ Could not read path wordlist: {_m(exc)}[/red]")
         return {"error": str(exc), "results": [], "findings": []}
 
     with Progress(SpinnerColumn(), TextColumn("[cyan]Probing paths"), BarColumn(),
@@ -422,11 +437,11 @@ def run_path_scan(domain: str, base_url: str = None, wordlist: str = None,
                             status_codes=status_codes, on_progress=lambda: progress.advance(task))
 
     if result["error"]:
-        console.print(f"[red]✘ {result['error']}[/red]")
+        console.print(f"[red]✘ {_m(result['error'])}[/red]")
         return result
 
-    console.print(f"Base URL: [bold]{result['base_url']}[/bold] - {result['total_paths']} path(s) "
-                  f"from {result['wordlist']} wordlist, status filter "
+    console.print(f"Base URL: [bold]{_m(result['base_url'])}[/bold] - {result['total_paths']} path(s) "
+                  f"from {_m(result['wordlist'])} wordlist, status filter "
                   f"[dim]{','.join(map(str, result['status_codes']))}[/dim]")
     if result["baseline"]:
         base = ", ".join(f"{b['status_code']}/{human_size(b['size'])}" for b in result["baseline"])
@@ -444,9 +459,9 @@ def run_path_scan(domain: str, base_url: str = None, wordlist: str = None,
         for rec in result["results"]:
             cstyle = _status_style(rec["status_code"])
             sstyle = SEVERITY_STYLES.get(rec["severity"], "white")
-            table.add_row(rec["path"], f"[{cstyle}]{rec['status_text']}[/{cstyle}]",
-                          rec["size_human"], rec["content_type"], rec["response_detail"],
-                          f"[{sstyle}]{rec['severity']}[/{sstyle}]")
+            table.add_row(_m(rec["path"]), f"[{cstyle}]{_m(rec['status_text'])}[/{cstyle}]",
+                          _m(rec["size_human"]), _m(rec["content_type"]), _m(rec["response_detail"]),
+                          f"[{sstyle}]{_m(rec['severity'])}[/{sstyle}]")
         console.print(table)
     else:
         console.print("[green]No paths matched the status filter.[/green]")
@@ -555,7 +570,25 @@ def export_csv(report: Dict[str, object], path: str) -> None:
     with open(path, "w", newline="", encoding="utf-8-sig") as fh:
         writer = csv.DictWriter(fh, fieldnames=fields)
         writer.writeheader()
-        writer.writerows(rows)
+        writer.writerows({k: _csv_safe(v) for k, v in row.items()} for row in rows)
+
+
+# A spreadsheet treats a cell starting with one of these as a formula.
+_CSV_FORMULA_CHARS = ("=", "+", "-", "@", "\t", "\r", "\n")
+
+
+def _csv_safe(value):
+    """
+    Neutralise spreadsheet formula injection (OWASP "CSV injection").
+
+    Many cells hold text from the scanned target (header values, titles,
+    banners). A value that starts with a formula character, even after
+    leading spaces, is prefixed with a single quote so Excel/LibreOffice show
+    it as text instead of evaluating it.
+    """
+    if isinstance(value, str) and value.lstrip(" ").startswith(_CSV_FORMULA_CHARS):
+        return "'" + value
+    return value
 
 
 # --------------------------------------------------------------------------- #
@@ -758,6 +791,8 @@ def build_html_report(report: Dict[str, object]) -> str:
     # 4. SSL / DNS
     if not sd:
         body = '<div class="empty">Not run.</div>'
+    elif not sd.get("ssl"):  # the stage failed before producing results
+        body = f'<div class="err">{_e(sd.get("error") or "No results.")}</div>'
     else:
         c = sd["ssl"]
         days = c["days_remaining"]
@@ -864,14 +899,31 @@ def export_report(report: Dict[str, object], path: str) -> None:
         parent = os.path.dirname(os.path.abspath(path))
         os.makedirs(parent, exist_ok=True)
         EXPORTERS[ext](report, path)
-        console.print(f"[bold green]✔ Report saved to {os.path.abspath(path)}[/bold green]")
+        console.print(f"[bold green]✔ Report saved to {_m(os.path.abspath(path))}[/bold green]")
     except OSError as exc:
-        console.print(f"[red]✘ Could not write report to {path}: {exc}[/red]")
+        console.print(f"[red]✘ Could not write report to {_m(path)}: {_m(exc)}[/red]")
 
 
 # --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
+def run_stage(name: str, func, *args, **kwargs) -> Dict[str, object]:
+    """
+    Run one recon stage so that its failure cannot end the whole scan.
+
+    Any unexpected exception (for example from malformed data sent by the
+    target) is reported and turned into {"error": ...}; the remaining stages
+    still run and the report with every finished stage is still written.
+    KeyboardInterrupt is not caught here, so Ctrl+C keeps working.
+    """
+    try:
+        return func(*args, **kwargs)
+    except Exception as exc:
+        message = f"{name} failed: {exc.__class__.__name__}: {exc}"
+        console.print(f"[red]✘ {_m(message)} - continuing with the next stage.[/red]")
+        return {"error": message, "results": [], "findings": []}
+
+
 def main() -> int:
     args = build_parser().parse_args()
 
@@ -902,19 +954,21 @@ def main() -> int:
         if args.skip_subdomains:
             console.print("[dim]Subdomain enumeration skipped (--skip-subdomains).[/dim]")
         else:
-            report["subdomains"] = run_subdomains(args.domain, wordlist=args.wordlist,
-                                                  bruteforce=not args.no_bruteforce)
-        report["port_scan"] = run_port_scan(args.domain, args.ports, args.threads, args.timeout,
-                                            show_all=args.show_all)
-        headers = run_headers_audit(args.domain)
+            report["subdomains"] = run_stage("Subdomain enumeration", run_subdomains, args.domain,
+                                             wordlist=args.wordlist,
+                                             bruteforce=not args.no_bruteforce)
+        report["port_scan"] = run_stage("Port scan", run_port_scan, args.domain, args.ports,
+                                        args.threads, args.timeout, show_all=args.show_all)
+        headers = run_stage("Header audit", run_headers_audit, args.domain)
         report["headers_audit"] = headers
-        report["ssl_dns"] = run_ssl_dns(args.domain)
+        report["ssl_dns"] = run_stage("SSL/DNS audit", run_ssl_dns, args.domain)
         # Reuse the scheme that worked for the header audit (https or http).
         base_url = None
         if headers.get("url"):
             base_url = headers["url"].split("://", 1)[0] + "://" + args.domain
-        report["path_scan"] = run_path_scan(args.domain, base_url, wordlist=args.path_wordlist,
-                                            status_codes=args.status_codes)
+        report["path_scan"] = run_stage("Path scan", run_path_scan, args.domain, base_url,
+                                        wordlist=args.path_wordlist,
+                                        status_codes=args.status_codes)
     except KeyboardInterrupt:
         console.print("\n[yellow]Interrupted by user - saving partial results.[/yellow]")
 

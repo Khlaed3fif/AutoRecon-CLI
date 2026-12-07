@@ -27,16 +27,21 @@ from typing import Callable, Dict, Iterable, List, Optional, Tuple
 import requests
 import urllib3
 
+from .http_utils import REQUEST_HEADERS, parse_content_length, read_body
+
 USER_AGENT = "AutoRecon-CLI/1.3 (+authorized security testing)"
 DEFAULT_STATUS_CODES = [200, 201, 204, 301, 302, 307, 308, 401, 403, 405, 500]
 DEFAULT_THREADS = 25
-MAX_BODY = 256 * 1024          # bytes read per response (title, snippet, size)
+MAX_BODY = 256 * 1024          # decoded bytes kept per response (title, snippet, size)
+BODY_DEADLINE = 15.0           # total seconds allowed to read one response body
 SOFT404_TOLERANCE = 0.05       # +/-5% body size counts as "same page"
 REDIRECT_CODES = {301, 302, 303, 307, 308}
 
 _TITLE_RE = re.compile(rb"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 _TAG_RE = re.compile(r"<[^>]+>")
-_SECRET_VALUE_RE = re.compile(r"([=:]\s*)[^\s,;]+")
+# "KEY=value", "export KEY=value", "key: value" -> keep only the key name.
+_SECRET_KEY_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][\w.\-]{0,40})\s*([=:])")
+REDACTED = "(content redacted)"
 REDACT_PATHS = {"/.htpasswd", "/.aws/credentials", "/.npmrc", "/.bash_history",
                 "/config.yml", "/config.yaml", "/config.json", "/appsettings.json",
                 "/docker-compose.yml", "/settings.py"}
@@ -316,28 +321,39 @@ def _snippet(body: bytes, content_type: str, limit: int = 45) -> str:
     return "(empty body)"
 
 
+def _redact(detail: str) -> str:
+    """
+    Hide the whole secret value of a snippet from a secret-bearing file.
+
+    'DB_PASSWORD="a b c"' -> 'DB_PASSWORD=***' and 'Authorization: Bearer x' ->
+    'Authorization: ***'. A line without a key name (a shell command, JSON,
+    a PEM block...) is replaced entirely, since any part of it may be secret.
+    """
+    match = _SECRET_KEY_RE.match(detail)
+    if match:
+        return f"{match.group(1)}{match.group(2)}***"
+    return REDACTED
+
+
 def _get(url: str, timeout: float) -> Dict[str, object]:
     """GET without redirects; read up to MAX_BODY bytes and measure the size."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", urllib3.exceptions.InsecureRequestWarning)
         resp = requests.get(url, timeout=timeout, allow_redirects=False, verify=False,
-                            stream=True, headers={"User-Agent": USER_AGENT})
+                            stream=True, headers={"User-Agent": USER_AGENT, **REQUEST_HEADERS})
     try:
-        body = resp.raw.read(MAX_BODY, decode_content=True) or b""
-        truncated = bool(resp.raw.read(1))
+        body, truncated = read_body(resp, MAX_BODY, BODY_DEADLINE)
     except Exception:
         body, truncated = b"", False
     finally:
         resp.close()
 
-    header_len = resp.headers.get("Content-Length")
-    if truncated and header_len and header_len.isdigit():
-        size = int(header_len)
-    else:
-        size = len(body)
+    # The header is target-controlled: only trust a sane ASCII number.
+    header_len = parse_content_length(resp.headers.get("Content-Length"))
+    size = header_len if truncated and header_len is not None else len(body)
     return {
         "status": resp.status_code, "reason": resp.reason or "", "body": body, "size": size,
-        "size_capped": truncated and not (header_len and header_len.isdigit()),
+        "size_capped": truncated and header_len is None,
         "content_type": (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower(),
         "location": resp.headers.get("Location"),
     }
@@ -389,9 +405,11 @@ def _classify(path: str, resp: Dict[str, object]) -> Dict[str, object]:
         sev = "Low" if base_sev in ("High", "Medium") else "Info"
         return {"severity": sev, "risk_note": f"Exists but access is denied. {risk}",
                 "response_detail": "Access Restricted"}
+    secret_path = path in REDACT_PATHS or path.startswith("/.env")
     if code == 500:
+        detail = _snippet(resp["body"], resp["content_type"])
         return {"severity": "Low", "risk_note": "Server error; may leak stack traces. " + risk,
-                "response_detail": _snippet(resp["body"], resp["content_type"])}
+                "response_detail": _redact(detail) if secret_path else detail}
     if code == 405:
         return {"severity": "Info", "risk_note": "Endpoint exists but GET is not allowed. " + risk,
                 "response_detail": "Method Not Allowed"}
@@ -399,9 +417,9 @@ def _classify(path: str, resp: Dict[str, object]) -> Dict[str, object]:
         return {"severity": "Info", "risk_note": risk, "response_detail": "(no content)"}
 
     detail = _snippet(resp["body"], resp["content_type"])
-    if path in REDACT_PATHS or path.startswith("/.env"):
+    if secret_path:
         # Prove the exposure without copying the secret into reports.
-        detail = _SECRET_VALUE_RE.sub(r"\1***", detail)
+        detail = _redact(detail)
     check = SIGNATURES.get(path)
     if check and not check(resp["body"]):
         return {"severity": "Info",

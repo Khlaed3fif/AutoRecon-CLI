@@ -16,7 +16,7 @@ import os
 import socket
 import ssl
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
 
 try:
@@ -27,6 +27,7 @@ except ImportError:  # pragma: no cover - reported at runtime instead
     HAVE_DNSPYTHON = False
 
 EXPIRY_WARNING_DAYS = 30
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 # --------------------------------------------------------------------------- #
@@ -135,13 +136,25 @@ def check_ssl(domain: str, port: int = 443, timeout: float = 5.0) -> Dict[str, o
     result["not_before"] = cert.get("notBefore", "")
     result["expires"] = cert.get("notAfter", "")
 
+    bad_date = False
     if result["expires"]:
-        expiry = datetime.fromtimestamp(ssl.cert_time_to_seconds(result["expires"]), tz=timezone.utc)
-        result["expires"] = expiry.strftime("%Y-%m-%d %H:%M UTC")
-        result["days_remaining"] = (expiry - datetime.now(timezone.utc)).days
+        # notAfter comes from the target (also via the unverified retry), so it
+        # can be malformed or out of range. Epoch + timedelta avoids the
+        # platform gmtime() limits of fromtimestamp() (e.g. dates before 1970
+        # on Windows); anything still unparseable is reported, not raised.
+        try:
+            expiry = _EPOCH + timedelta(seconds=ssl.cert_time_to_seconds(result["expires"]))
+            result["expires"] = expiry.strftime("%Y-%m-%d %H:%M UTC")
+            result["days_remaining"] = (expiry - datetime.now(timezone.utc)).days
+        except (ValueError, OverflowError, OSError) as exc:
+            bad_date = True
+            result["error"] = f"could not parse certificate expiry date: {exc.__class__.__name__}"
 
     days = result["days_remaining"]
-    if days is not None and days < 0:
+    if bad_date:
+        result.update(status="Invalid", severity="Medium",
+                      note="Certificate expiry date (notAfter) is malformed or out of range.")
+    elif days is not None and days < 0:
         result.update(status="Expired", severity="High",
                       note=f"Certificate expired {abs(days)} day(s) ago.")
     elif result["verify_error"]:
@@ -198,27 +211,46 @@ def _evaluate_spf(records: List[str]) -> Dict[str, object]:
             "note": "No enforcing 'all' mechanism ('?all' or none); spoofing is not blocked."}
 
 
-def _evaluate_dmarc(records: List[str], source: str) -> Dict[str, object]:
+def _evaluate_dmarc(records: List[str], source: str, for_subdomain: bool = False) -> Dict[str, object]:
+    """
+    Rate the DMARC policy that receivers actually apply (RFC 7489).
+
+    `for_subdomain` is True when the record was inherited from the
+    organisational domain: receivers then use its `sp` tag (falling back to
+    `p`). `pct` below 100 only applies the policy to part of the failing mail,
+    and more than one DMARC record means receivers apply no policy at all.
+    """
     dmarc = [r for r in records if r.lower().startswith("v=dmarc1")]
     if not dmarc:
         return {"record": None, "policy": None, "source": source, "status": "Missing",
                 "severity": "Medium",
                 "note": "No DMARC policy: receivers get no instruction for spoofed mail."}
+    if len(dmarc) > 1:
+        return {"record": " | ".join(dmarc), "policy": None, "source": source,
+                "status": "Invalid", "severity": "Medium",
+                "note": "Multiple DMARC records found; receivers ignore DMARC entirely."}
     rec = dmarc[0]
     tags = {}
     for part in rec.split(";"):
         key, _, value = part.strip().partition("=")
         tags[key.strip().lower()] = value.strip().lower()
-    policy = tags.get("p", "")
+    tag = "sp" if for_subdomain and tags.get("sp") else "p"
+    policy = tags.get(tag, "")
+    pct_raw = tags.get("pct", "100")
+    pct = int(pct_raw) if pct_raw.isascii() and pct_raw.isdigit() and int(pct_raw) <= 100 else 100
     base = {"record": rec, "policy": policy or None, "source": source}
+    if policy in ("reject", "quarantine") and pct < 100:
+        return {**base, "status": "Partial", "severity": "Medium",
+                "note": f"{tag}={policy} but pct={pct}: the policy applies to only {pct}% of "
+                        "spoofed mail; the rest is delivered."}
     if policy == "reject":
         return {**base, "status": "Enforced", "severity": "Info",
-                "note": "p=reject: spoofed mail is rejected."}
+                "note": f"{tag}=reject: spoofed mail is rejected."}
     if policy == "quarantine":
         return {**base, "status": "Enforced", "severity": "Low",
-                "note": "p=quarantine: spoofed mail goes to spam. Consider p=reject."}
+                "note": f"{tag}=quarantine: spoofed mail goes to spam. Consider {tag}=reject."}
     return {**base, "status": "Monitor only", "severity": "Medium",
-            "note": f"p={policy or 'missing'}: reports only, spoofed mail is still delivered."}
+            "note": f"{tag}={policy or 'missing'}: reports only, spoofed mail is still delivered."}
 
 
 def check_dns(domain: str, timeout: float = 5.0) -> Dict[str, object]:
@@ -240,7 +272,8 @@ def check_dns(domain: str, timeout: float = 5.0) -> Dict[str, object]:
         parent = _parent_domain(domain)
         if dmarc["status"] == "Missing" and parent:
             parent_name = f"_dmarc.{parent}"
-            parent_dmarc = _evaluate_dmarc(_txt_records(parent_name, timeout), parent_name)
+            parent_dmarc = _evaluate_dmarc(_txt_records(parent_name, timeout), parent_name,
+                                           for_subdomain=True)
             if parent_dmarc["status"] != "Missing":
                 parent_dmarc["note"] += f" (inherited from {parent})"
                 dmarc = parent_dmarc
