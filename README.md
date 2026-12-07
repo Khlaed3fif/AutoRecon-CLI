@@ -4,7 +4,7 @@
 
 AutoRecon-CLI maps a target's attack surface in five stages: subdomains, open ports and service banners, HTTP security headers, TLS certificate plus SPF/DMARC email security, and exposed sensitive files. You get a color-coded terminal report and a JSON, CSV or self-contained HTML export.
 
-[![Version](https://img.shields.io/badge/version-1.3.0-blue.svg)](https://github.com/Khlaed3fif/AutoRecon-CLI)
+[![Version](https://img.shields.io/badge/version-1.3.1-blue.svg)](https://github.com/Khlaed3fif/AutoRecon-CLI)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB.svg?logo=python&logoColor=white)](https://www.python.org/)
 
@@ -24,6 +24,7 @@ AutoRecon-CLI maps a target's attack surface in five stages: subdomains, open po
 - [Screenshots](#screenshots)
 - [Running the Tests](#running-the-tests)
 - [Notes and Limitations](#notes-and-limitations)
+- [Changelog](#changelog)
 - [Legal Disclaimer](#legal-disclaimer)
 - [License](#license)
 
@@ -35,9 +36,9 @@ AutoRecon-CLI maps a target's attack surface in five stages: subdomains, open po
 - **Four keyless passive sources, queried concurrently:** [crt.sh](https://crt.sh), CertSpotter, AlienVault OTX and HackerTarget. If one source fails (HTTP 502, rate limits, timeouts), the others still count. The terminal shows each source as ✔ with its count or ✘ with the error.
 - **Normalization and deduplication:** wildcard entries (`*.`) are stripped and out-of-scope look-alikes are rejected (`evilexample.com` does not match `example.com`). Every subdomain records which source(s) found it.
 - **Active DNS brute-forcing** with a built-in list of 112 high-value prefixes (`www`, `vpn`, `dev`, `staging`, `jenkins`, `grafana`…) or your own wordlist (`-w`).
-- **Wildcard DNS detection:** random labels are resolved first. If they answer, brute-force hits that point only at the wildcard IPs are dropped as false positives.
+- **Wildcard DNS detection:** random labels are resolved first. If they answer with an IP or a CNAME, brute-force hits that point only at those wildcard answers are dropped as false positives.
 - **Deep probing:** concurrent A and CNAME resolution (`dnspython`), then a quick HTTPS request with HTTP fallback for the status code, `<title>` and `Server` header of every live host.
-- **Subdomain takeover hint:** a CNAME whose target no longer resolves is flagged as a *dangling CNAME*.
+- **Subdomain takeover hint:** a CNAME whose target no longer resolves is flagged as a *dangling CNAME* (Medium). This applies to names from passive sources and to names found only by DNS brute force: a wordlist hit such as `shop.example.com → gone.herokuapp.com` with no A record is kept and reported, not discarded as a miss.
 
 ### 2. TCP Port Scan with Multi-Stage Banner Grabbing
 - Multi-threaded TCP connect scan (no root or admin rights needed) that reports each port as **open**, **closed** or **filtered**.
@@ -52,21 +53,35 @@ AutoRecon-CLI maps a target's attack surface in five stages: subdomains, open po
 Fetches the site over HTTPS (HTTP fallback; invalid certificates are tolerated and reported) and checks `Strict-Transport-Security`, `Content-Security-Policy`, `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy` and `Permissions-Policy`. Each missing header is rated, and the result is a score out of 6.
 
 ### 4. SSL/TLS Certificate and DNS Email Security
-- Inspects the certificate on port 443: subject, issuer, expiry date, days remaining and TLS version. Status is **Valid**, **Expiring** (under 30 days), **Untrusted**, **Expired** or **Missing**. Expired and self-signed certificates are still decoded, so their details are reported.
-- Evaluates **SPF** (`v=spf1`, including `+all`, `~all`, `-all` and duplicate records) and **DMARC** (`p=none`, `quarantine`, `reject`). If a subdomain has no DMARC record, the parent domain's policy is used, as mail receivers do.
+- Inspects the certificate on port 443: subject, issuer, expiry date, days remaining and TLS version. Status is **Valid**, **Expiring** (under 30 days), **Untrusted**, **Expired**, **Invalid** (malformed or out-of-range expiry date) or **Missing**. Expired and self-signed certificates are still decoded, so their details are reported.
+- Evaluates **SPF** (`v=spf1`, including `+all`, `~all`, `-all` and duplicate records) and **DMARC** (`p=none`, `quarantine`, `reject`), rating the policy that mail receivers actually apply (RFC 7489):
+  - If a subdomain has no DMARC record, the parent domain's record is used, and its **`sp=`** (subdomain policy) tag takes precedence over `p=`. For example, parent `p=reject; sp=none` is reported as *Monitor only* for the subdomain.
+  - **Partial** (Medium): `p=quarantine` or `p=reject` with `pct` below 100, so the policy covers only part of the spoofed mail (e.g. `pct=0` enforces nothing).
+  - **Invalid** (Medium): more than one DMARC record. Receivers then ignore DMARC entirely.
 
 ### 5. Sensitive Path and Directory Discovery
 - Concurrently probes **~150 high-value paths** (25 threads): secrets and configs (`/.env`, `/.git/config`, `/web.config`…), admin panels (`/phpmyadmin`, `/manager/html`…), API docs (`/swagger.json`, `/actuator/env`…), backups and logs (`/backup.zip`, `/dump.sql`…), info-disclosure files (`/phpinfo.php`, `/server-status`…) and common directories.
 - **Soft-404 filtering:** two random non-existent paths set a baseline. Any response with the same status code and a body size within ±5% is discarded.
 - **Content signatures:** a 200 for a high-value file must look like the real thing (`[core]` in a Git config, `PK` for a ZIP, `CREATE TABLE` in a SQL dump), or it is downgraded to Info.
 - Redirects are not followed, so the exact `Location` is captured. Each hit reports status text, size, MIME type, a title, snippet or redirect target, severity and a risk note.
-- **No secrets copied into reports:** `.env` and credential snippets keep the key names but mask the values (`DB_PASSWORD=***`).
+- **No secrets copied into reports:** for `.env*` files and other credential files (including their HTTP 500 pages), only the key name is kept and the *whole* value is masked. A line with no key name is replaced entirely:
+
+  | First line of the exposed file | Shown in terminal and reports |
+  |---|---|
+  | `DB_PASSWORD="correct horse battery"` | `DB_PASSWORD=***` |
+  | `export API_KEY=abc123` | `API_KEY=***` |
+  | `Authorization: Bearer eyJhbGci…` | `Authorization:***` |
+  | `mysql -uroot -pS3cret` (e.g. `.bash_history`) | `(content redacted)` |
 
 ### Engineering
 - Concurrency throughout (`ThreadPoolExecutor`) for I/O-bound work.
-- Graceful degradation: network failures are caught and reported, and the scan continues. `Ctrl+C` saves partial results.
+- Graceful degradation: network failures are caught and reported, and the scan continues. Each stage is also isolated, so an unexpected error in one stage is recorded in the report and the remaining stages still run. `Ctrl+C` saves partial results.
 - Modular design: each stage is an independent module that returns plain dicts. The CLI handles rendering and export.
-- Target-controlled text is HTML-escaped in reports, so a hostile page title cannot inject script into your report.
+- Hostile targets are expected. Everything the target sends is treated as untrusted:
+  - It is HTML-escaped in reports, so a hostile page title cannot inject script.
+  - It is escaped for the terminal, so text such as `[/x]` in a banner cannot crash or restyle the output.
+  - It is neutralised in CSV, so a cell starting with `=`, `+`, `-` or `@` is not run as a spreadsheet formula.
+- Bounded network reads: response bodies are capped by *decoded* size (a gzip "bomb" cannot fill memory), and every body read and HTTP banner probe has a total deadline, so a server trickling one byte at a time cannot stall the scan. The header audit reads headers only.
 
 ---
 
@@ -81,9 +96,11 @@ AutoRecon-CLI/
 │   ├── port_scanner.py       # Threaded TCP connect scanner with 4-stage banner grabbing
 │   ├── headers_audit.py      # HTTP security header audit and scoring
 │   ├── ssl_dns_audit.py      # TLS certificate inspection, SPF and DMARC evaluation
-│   └── path_scanner.py       # Sensitive path discovery with soft-404 filtering and severity rating
+│   ├── path_scanner.py       # Sensitive path discovery with soft-404 filtering and severity rating
+│   └── http_utils.py         # Size- and time-bounded HTTP body reading shared by the scanners
 ├── tests/
-│   └── test_autorecon.py     # Offline unit tests (unittest + unittest.mock, no network calls)
+│   ├── test_autorecon.py     # Offline unit tests (unittest + unittest.mock, no network calls)
+│   └── test_security_fixes.py # Regression tests for hostile-target hardening (v1.3.1)
 ├── docs/
 │   └── screenshots/          # Images used in this README
 ├── requirements.txt          # Third-party dependencies
@@ -167,7 +184,19 @@ Please be gentle with these public test hosts. Avoid aggressive thread counts an
 | `-v`, `--version` | – | – | Print the version and exit. |
 | `-h`, `--help` | – | – | Show the help message and exit. |
 
-**Fixed internal timeouts:** passive sources 20 s, DNS 3 s, subdomain HTTP probe 3 s, header audit 10 s, TLS/DNS checks 5 s, each path request 8 s.
+**Fixed internal timeouts** (per socket read):
+- passive sources 20 s;
+- DNS 3 s;
+- subdomain HTTP probe 3 s;
+- header audit 10 s;
+- TLS/DNS checks 5 s;
+- each path request 8 s.
+
+**Total deadlines:**
+- path response body 15 s;
+- subdomain probe body 10 s;
+- header-audit redirect chain 30 s;
+- port HTTP banner probe 8 s.
 
 ---
 
@@ -176,7 +205,7 @@ Please be gentle with these public test hosts. Avoid aggressive thread counts an
 | Format | Best for | Contents |
 |---|---|---|
 | **JSON** | Automation, archiving, diffing scans | The full nested result of every stage, including raw response headers, source status and the soft-404 baseline. |
-| **CSV** | Sorting and filtering in Excel | One finding per row: `category, target, item, status, severity, detail`. UTF-8 with BOM, so Excel opens it correctly. |
+| **CSV** | Sorting and filtering in Excel | One finding per row: `category, target, item, status, severity, detail`. UTF-8 with BOM, so Excel opens it correctly. Cells that start with a formula character are prefixed with `'`. |
 | **HTML** | Sharing with people | A single dark-themed file with no external assets or JavaScript: summary cards, a Key Findings list, color-coded severity badges and a table for each of the five stages. |
 
 ---
@@ -190,7 +219,7 @@ Please be gentle with these public test hosts. Avoid aggressive thread counts an
 | Exposed secrets, VCS metadata, backups/dumps, DB admin UIs, `/actuator/env` | 🔴 High |
 | Telnet, SMB, Redis or Docker API port open | 🔴 High |
 | Missing `X-Frame-Options` / `X-Content-Type-Options` | 🟡 Medium |
-| Untrusted or missing certificate; SPF missing/neutral; DMARC missing or `p=none` | 🟡 Medium |
+| Untrusted, missing or invalid-date certificate; SPF missing/neutral; DMARC missing, `p=none`, Partial (`pct` < 100) or Invalid (multiple records) | 🟡 Medium |
 | Exposed admin panels, API docs, logs, `phpinfo`, `server-status` | 🟡 Medium |
 | FTP, RDP, VNC or database port open; dangling CNAME | 🟡 Medium |
 | Missing `Referrer-Policy` / `Permissions-Policy` | 🔵 Low |
@@ -216,13 +245,28 @@ Please be gentle with these public test hosts. Avoid aggressive thread counts an
 
 ## Running the Tests
 
-The test suite uses only the standard library (`unittest` and `unittest.mock`). Every network call is mocked, so it runs offline in well under a second.
+The test suite has **76 tests** and uses only the standard library (`unittest` and `unittest.mock`). Every network call is mocked, so it runs offline in a couple of seconds.
 
 ```bash
 python -m unittest discover -s tests -v
+# Windows with the Python launcher:
+py -m unittest discover -s tests -v
 ```
 
-It covers subdomain normalization, deduplication and wildcard filtering, header auditing and scoring, soft-404 detection and path classification, banner parsing, CLI validators, and JSON/CSV/HTML report generation, including HTML escaping of target-controlled content.
+- `tests/test_autorecon.py` (35 tests) covers:
+  - subdomain normalization, deduplication and wildcard filtering;
+  - header auditing and scoring;
+  - soft-404 detection and path classification;
+  - banner parsing and CLI validators;
+  - JSON/CSV/HTML report generation, including HTML escaping of target-controlled content.
+- `tests/test_security_fixes.py` (41 tests) covers hostile-target behaviour:
+  - stage isolation;
+  - terminal markup escaping and CSV formula neutralisation;
+  - full secret redaction;
+  - malformed `Content-Length` and certificate dates;
+  - decompression bombs and trickling responses;
+  - DMARC `sp`/`pct`/duplicate handling;
+  - dangling CNAMEs found by brute force.
 
 ---
 
@@ -233,6 +277,23 @@ It covers subdomain normalization, deduplication and wildcard filtering, header 
 - Banner grabbing sends small probes (`HEAD /`, `PING`, blank lines). Silent ports take longer, because each probe waits up to the timeout.
 - Port scanning and subdomain resolution use IPv4.
 - The DMARC parent-domain fallback drops the first label, so it can be wrong for multi-part TLDs such as `co.uk`.
+
+---
+
+## Changelog
+
+**v1.3.1 – Security hardening.** Twelve robustness and security fixes for scanning hostile targets:
+- Per-stage error isolation: a failing stage no longer aborts the run or loses the report.
+- Rich markup escaping for all target-supplied text.
+- CSV formula-injection protection.
+- Full secret redaction (`***` / `(content redacted)`).
+- Correct DMARC evaluation (`sp`, `pct` → **Partial**, multiple records → **Invalid**).
+- Dangling CNAMEs found by brute force are now reported.
+- Size- and time-bounded HTTP reads: decoded-size cap, total deadlines, header audit without body reads, port-probe deadline.
+- Safe `Content-Length` and certificate-date parsing.
+- 41 new regression tests (76 in total).
+
+**v1.3.0** – Initial public release.
 
 ---
 
