@@ -10,6 +10,7 @@ from .port_scanner import scan_ports, parse_ports
 from .headers_audit import audit_headers, SECURITY_HEADERS
 from .ssl_dns_audit import audit_ssl_dns
 from .path_scanner import scan_paths, SENSITIVE_PATHS
+from .fingerprint import fingerprint, WAF_SIGNATURES, TECH_SIGNATURES
 
 __all__ = [
     "enumerate_subdomains",
@@ -20,6 +21,9 @@ __all__ = [
     "audit_ssl_dns",
     "scan_paths",
     "SENSITIVE_PATHS",
+    "fingerprint",
+    "WAF_SIGNATURES",
+    "TECH_SIGNATURES",
 ]
 
-__version__ = "1.3.1"
+__version__ = "1.4.0"

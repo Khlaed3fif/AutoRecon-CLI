@@ -72,6 +72,29 @@ def _follow(url: str, timeout: float, verify: bool) -> "requests.Response":
     raise requests.exceptions.TooManyRedirects(f"more than {MAX_REDIRECTS} redirects")
 
 
+MAX_SET_COOKIES = 50
+
+
+def _set_cookie_list(resp) -> List[str]:
+    """
+    Every Set-Cookie line of the response, one string per cookie.
+
+    dict(resp.headers) merges repeated Set-Cookie headers into one
+    comma-joined string, and Expires dates contain commas too, so cookie
+    names cannot be recovered reliably from it. urllib3 keeps the separate
+    lines in resp.raw.headers. Test doubles (or other clients) may have no
+    raw headers, so any failure just yields an empty list.
+    """
+    try:
+        raw_headers = getattr(getattr(resp, "raw", None), "headers", None)
+        getlist = getattr(raw_headers, "getlist", None)
+        if getlist is None:
+            return []
+        return [str(line) for line in getlist("Set-Cookie")][:MAX_SET_COOKIES]
+    except Exception:
+        return []
+
+
 def _fetch(url: str, timeout: int) -> Dict[str, object]:
     """
     GET a URL and return response metadata.
@@ -94,6 +117,7 @@ def _fetch(url: str, timeout: int) -> Dict[str, object]:
         "final_url": resp.url,
         "status_code": resp.status_code,
         "headers": dict(resp.headers),
+        "set_cookies": _set_cookie_list(resp),
         "ssl_error": ssl_error,
     }
 
@@ -110,6 +134,7 @@ def audit_headers(domain: str, timeout: int = 10) -> Dict[str, object]:
             "missing": [{"header", "severity", "description"}],
             "score": "x/6",
             "all_headers": {...},
+            "set_cookies": [raw Set-Cookie lines, max 50],
         }
     """
     report: Dict[str, object] = {
@@ -122,6 +147,7 @@ def audit_headers(domain: str, timeout: int = 10) -> Dict[str, object]:
         "missing": [],
         "score": None,
         "all_headers": {},
+        "set_cookies": [],
     }
 
     errors: List[str] = []
@@ -148,6 +174,7 @@ def audit_headers(domain: str, timeout: int = 10) -> Dict[str, object]:
         "status_code": response["status_code"],
         "ssl_error": response["ssl_error"],
         "all_headers": response["headers"],
+        "set_cookies": response.get("set_cookies") or [],
     })
     if errors:
         # e.g. HTTPS failed but HTTP worked: worth surfacing.

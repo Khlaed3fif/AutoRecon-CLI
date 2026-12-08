@@ -39,7 +39,7 @@ except ImportError:  # pragma: no cover - friendly message instead of a tracebac
     sys.exit(1)
 
 from modules import (SECURITY_HEADERS, audit_headers, audit_ssl_dns, enumerate_subdomains,
-                     parse_ports, scan_paths, scan_ports)
+                     fingerprint, parse_ports, scan_paths, scan_ports)
 from modules import __version__
 from modules.path_scanner import DEFAULT_STATUS_CODES, human_size
 from modules.port_scanner import DEFAULT_PORTS, DEFAULT_TIMEOUT
@@ -140,8 +140,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="autorecon",
         description=("AutoRecon-CLI: subdomain enumeration, TCP port scanning with banner\n"
-                     "grabbing, HTTP security header auditing, SSL/TLS + DNS email security\n"
-                     "checks and sensitive path discovery. For authorized testing only.\n\n"
+                     "grabbing, HTTP security header auditing, passive WAF/CDN and technology\n"
+                     "fingerprinting, SSL/TLS + DNS email security checks and sensitive path\n"
+                     "discovery. For authorized testing only.\n\n"
                      + CREDIT),
         epilog="Example: python autorecon.py -d scanme.nmap.org -p 22,80,443 -o report.html",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -166,6 +167,8 @@ def build_parser() -> argparse.ArgumentParser:
                              "(one prefix per line; default: built-in list of ~110 names)")
     parser.add_argument("--no-bruteforce", action="store_true",
                         help="skip active DNS brute-forcing (passive sources only)")
+    parser.add_argument("--no-fingerprint", action="store_true",
+                        help="skip WAF/CDN and technology fingerprinting")
     parser.add_argument("--path-wordlist", type=wordlist_file, default=None,
                         help="custom wordlist of paths/files for directory discovery "
                              "(one per line; default: built-in list of ~150 paths)")
@@ -364,8 +367,75 @@ def run_headers_audit(domain: str) -> Dict[str, object]:
     return result
 
 
+CONFIDENCE_STYLES = {"High": "bold green", "Medium": "yellow", "Low": "dim"}
+
+
+def _empty_fingerprint(error: str = None, skipped: bool = False) -> Dict[str, object]:
+    """Fingerprint result for a stage that did not run, with every list empty."""
+    result = {"source_url": None, "error": error, "waf": [], "technologies": [],
+              "disclosures": [], "cookies": []}
+    if skipped:
+        result["skipped"] = True
+    return result
+
+
+def run_fingerprint(headers_result: Dict[str, object]) -> Dict[str, object]:
+    """
+    Stage 4: passive WAF/CDN and technology detection.
+
+    Reuses the response the header audit already fetched, so this stage sends
+    no traffic of its own.
+    """
+    console.rule("[bold blue]4. WAF/CDN & Technology Fingerprinting")
+    headers_result = headers_result or {}
+    if headers_result.get("status_code") is None:
+        result = _empty_fingerprint("No HTTP response to fingerprint (header audit failed)")
+        console.print(f"[yellow]⚠ {_m(result['error'])}[/yellow]")
+        return result
+
+    result = fingerprint(headers_result.get("all_headers") or {},
+                         headers_result.get("set_cookies"), headers_result.get("final_url"))
+
+    def conf_cell(level):
+        style = CONFIDENCE_STYLES.get(level, "white")
+        return f"[{style}]{_m(level)}[/{style}]"
+
+    if result["waf"]:
+        table = Table(box=box.ROUNDED, header_style="bold magenta", title="WAF / CDN",
+                      title_style="bold")
+        table.add_column("Name", style="bold")
+        table.add_column("Category")
+        table.add_column("Confidence", justify="center")
+        table.add_column("Evidence", overflow="fold", max_width=70)
+        for rec in result["waf"]:
+            table.add_row(_m(rec["name"]), _m(rec["category"]), conf_cell(rec["confidence"]),
+                          _m("\n".join(rec["evidence"])))
+        console.print(table)
+    else:
+        console.print("[dim]No WAF/CDN detected (passive check; absence is not proof)[/dim]")
+
+    if result["technologies"]:
+        table = Table(box=box.ROUNDED, header_style="bold magenta", title="Technologies",
+                      title_style="bold")
+        table.add_column("Name", style="bold")
+        table.add_column("Category")
+        table.add_column("Version")
+        table.add_column("Confidence", justify="center")
+        table.add_column("Evidence", overflow="fold", max_width=60)
+        for rec in result["technologies"]:
+            table.add_row(_m(rec["name"]), _m(rec["category"]), _m(rec["version"] or "-"),
+                          conf_cell(rec["confidence"]), _m("\n".join(rec["evidence"])))
+        console.print(table)
+    else:
+        console.print("[dim]No technologies identified from the response headers.[/dim]")
+
+    for rec in result["disclosures"]:
+        console.print(f"[yellow]⚠ {_m(rec['detail'])}: {_m(rec['value'])}[/yellow]")
+    return result
+
+
 def run_ssl_dns(domain: str) -> Dict[str, object]:
-    console.rule("[bold blue]4. SSL/TLS & DNS Email Security")
+    console.rule("[bold blue]5. SSL/TLS & DNS Email Security")
     with console.status("[cyan]Inspecting certificate and querying TXT records...", spinner="dots"):
         result = audit_ssl_dns(domain)
 
@@ -421,7 +491,7 @@ def _status_style(code) -> str:
 
 def run_path_scan(domain: str, base_url: str = None, wordlist: str = None,
                   status_codes: List[int] = None) -> Dict[str, object]:
-    console.rule("[bold blue]5. Sensitive Path & Directory Discovery")
+    console.rule("[bold blue]6. Sensitive Path & Directory Discovery")
     from modules.path_scanner import load_path_wordlist
     try:
         total = len(load_path_wordlist(wordlist))
@@ -507,6 +577,20 @@ def collect_findings(report: Dict[str, object]) -> List[Dict[str, str]]:
     for rec in hdrs.get("missing", []):
         findings.append({"stage": "Headers", "item": rec["header"], "severity": rec["severity"],
                          "detail": "Missing: " + rec["description"]})
+    # .get(...) or {} so reports written before 1.4.0 (no "fingerprint" key) still work.
+    fp = report.get("fingerprint") or {}
+    for rec in fp.get("waf") or []:
+        findings.append({"stage": "Fingerprint", "item": rec["name"], "severity": "Info",
+                         "detail": f"{rec['category']} detected ({rec['confidence']}): "
+                                   + ", ".join(rec["evidence"])})
+    for rec in fp.get("technologies") or []:
+        item = rec["name"] + (f" {rec['version']}" if rec.get("version") else "")
+        findings.append({"stage": "Fingerprint", "item": item, "severity": "Info",
+                         "detail": f"{rec['category']} detected ({rec['confidence']}): "
+                                   + ", ".join(rec["evidence"])})
+    for rec in fp.get("disclosures") or []:
+        findings.append({"stage": "Fingerprint", "item": rec["header"], "severity": rec["severity"],
+                         "detail": f"{rec['detail']}: {rec['value']}"})
     sd = report.get("ssl_dns") or {}
     for rec in sd.get("findings", []):
         findings.append({"stage": "SSL/DNS", "item": rec["check"], "severity": rec["severity"],
@@ -553,6 +637,22 @@ def export_csv(report: Dict[str, object], path: str) -> None:
         rows.append({"category": "header", "target": hdrs.get("final_url") or domain,
                      "item": rec["header"], "status": "missing", "severity": rec["severity"],
                      "detail": rec["description"]})
+
+    fp = report.get("fingerprint") or {}
+    fp_target = fp.get("source_url") or hdrs.get("final_url") or domain
+    for rec in fp.get("waf") or []:
+        rows.append({"category": "waf", "target": fp_target, "item": rec["name"],
+                     "status": rec["confidence"], "severity": "Info",
+                     "detail": f"category={rec['category']}; evidence={', '.join(rec['evidence'])}"})
+    for rec in fp.get("technologies") or []:
+        rows.append({"category": "tech", "target": fp_target, "item": rec["name"],
+                     "status": rec["confidence"], "severity": "Info",
+                     "detail": f"category={rec['category']}; version={rec.get('version') or '-'}; "
+                               f"evidence={', '.join(rec['evidence'])}"})
+    for rec in fp.get("disclosures") or []:
+        rows.append({"category": "disclosure", "target": fp_target, "item": rec["header"],
+                     "status": "disclosed", "severity": rec["severity"],
+                     "detail": f"{rec['detail']}: {rec['value']}"})
 
     sd = report.get("ssl_dns") or {}
     for rec in sd.get("findings", []):
@@ -662,6 +762,14 @@ def _table(headers: List[str], rows: List[List[str]], empty: str = "No data.") -
     return f'<div class="scroll"><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>'
 
 
+# Confidence is not a severity: High confidence is shown green, not red.
+_CONFIDENCE_BADGE = {"High": "ok", "Medium": "low", "Low": "info"}
+
+
+def _confidence_badge(level: str) -> str:
+    return f'<span class="badge b-{_CONFIDENCE_BADGE.get(level, "info")}">{_e(level)}</span>'
+
+
 def _section(title: str, subtitle: str, body: str) -> str:
     sub = f"<small>{_e(subtitle)}</small>" if subtitle else ""
     return f"<section><h2>{_e(title)}{sub}</h2>{body}</section>"
@@ -675,12 +783,16 @@ def build_html_report(report: Dict[str, object]) -> str:
     hdrs = report.get("headers_audit") or {}
     sd = report.get("ssl_dns") or {}
     paths = report.get("path_scan") or {}
+    fp = report.get("fingerprint") or {}
+    fp_ran = bool(fp) and not fp.get("skipped") and not fp.get("error")
+    waf_list = fp.get("waf") or []
 
     cards = [
         (len(scan.get("open_ports", [])), "Open ports", ""),
         (f"{subs.get('total_resolved', 0)}/{subs.get('total_found', 0)}" if subs else "–",
          "Live subdomains", ""),
         (hdrs.get("score") or "–", "Header score", ""),
+        ((waf_list[0]["name"] if waf_list else "None") if fp_ran else "–", "WAF / CDN", ""),
         ((sd.get("ssl") or {}).get("status", "–"), "TLS certificate", ""),
         (sev_counts["High"], "High", "high"),
         (sev_counts["Medium"], "Medium", "medium"),
@@ -788,7 +900,36 @@ def build_html_report(report: Dict[str, object]) -> str:
                 + _table(["Header", "Status", "Severity", "Value / Recommendation"], rows))
     sections.append(_section("3. HTTP Security Headers", f"score {hdrs.get('score') or '-'}", body))
 
-    # 4. SSL / DNS
+    # 4. Fingerprinting
+    if not fp:
+        body = '<div class="empty">Not run.</div>'
+    elif fp.get("skipped"):
+        body = '<div class="empty">Skipped.</div>'
+    elif fp.get("error"):
+        body = f'<div class="err">{_e(fp["error"])}</div>'
+    else:
+        def evidence(rec):
+            return f'<span class="mono">{_e(", ".join(rec.get("evidence") or []))}</span>'
+
+        waf_rows = [[f"<b>{_e(r['name'])}</b>", _e(r["category"]),
+                     _confidence_badge(r["confidence"]), evidence(r)] for r in waf_list]
+        tech_rows = [[f"<b>{_e(r['name'])}</b>", _e(r["category"]),
+                      f'<span class="mono">{_e(r.get("version") or "-")}</span>',
+                      _confidence_badge(r["confidence"]), evidence(r)]
+                     for r in fp.get("technologies") or []]
+        body = (f'<div class="sub">{_e(fp.get("source_url") or hdrs.get("final_url") or "-")} '
+                '&middot; passive, from the response the header audit fetched</div>'
+                + _table(["WAF / CDN", "Category", "Confidence", "Evidence"], waf_rows,
+                         "No WAF/CDN detected (passive check; absence is not proof).")
+                + _table(["Technology", "Category", "Version", "Confidence", "Evidence"], tech_rows,
+                         "No technologies identified from the response headers."))
+    n_tech = len(fp.get("technologies") or [])
+    sections.append(_section("4. WAF/CDN & Technology Fingerprinting",
+                             (f"{len(waf_list)} WAF/CDN, {n_tech} "
+                              f"technolog{'y' if n_tech == 1 else 'ies'}") if fp_ran else "passive",
+                             body))
+
+    # 5. SSL / DNS
     if not sd:
         body = '<div class="empty">Not run.</div>'
     elif not sd.get("ssl"):  # the stage failed before producing results
@@ -816,9 +957,9 @@ def build_html_report(report: Dict[str, object]) -> str:
                 + (f'<div class="err">{_e(sd["dns"]["error"])}</div>' if sd["dns"].get("error") else "")
                 + _table(["Check", "Status", "Severity", "Record", "Note"], dns_rows,
                          "DNS checks unavailable."))
-    sections.append(_section("4. SSL/TLS & DNS Email Security", "certificate, SPF, DMARC", body))
+    sections.append(_section("5. SSL/TLS & DNS Email Security", "certificate, SPF, DMARC", body))
 
-    # 5. Paths
+    # 6. Paths
     if not paths:
         body = '<div class="empty">Not run.</div>'
     elif paths.get("error"):
@@ -848,7 +989,7 @@ def build_html_report(report: Dict[str, object]) -> str:
         body = (f'<div class="sub">{meta}</div>'
                 + _table(["Path", "Status", "Size", "Content-Type", "Response / Redirect",
                           "Severity", "Risk note"], rows, "No paths matched the status filter."))
-    sections.append(_section("5. Sensitive Path & Directory Discovery",
+    sections.append(_section("6. Sensitive Path & Directory Discovery",
                              f"{len(paths.get('results', []))} discovered, "
                              f"{len(paths.get('findings', []))} rated", body))
 
@@ -946,6 +1087,7 @@ def main() -> int:
         "subdomains": None,
         "port_scan": None,
         "headers_audit": None,
+        "fingerprint": None,
         "ssl_dns": None,
         "path_scan": None,
     }
@@ -961,6 +1103,11 @@ def main() -> int:
                                         args.threads, args.timeout, show_all=args.show_all)
         headers = run_stage("Header audit", run_headers_audit, args.domain)
         report["headers_audit"] = headers
+        if args.no_fingerprint:
+            console.print("[dim]WAF/CDN & technology fingerprinting skipped (--no-fingerprint).[/dim]")
+            report["fingerprint"] = _empty_fingerprint(skipped=True)
+        else:
+            report["fingerprint"] = run_stage("Fingerprinting", run_fingerprint, headers)
         report["ssl_dns"] = run_stage("SSL/DNS audit", run_ssl_dns, args.domain)
         # Reuse the scheme that worked for the header audit (https or http).
         base_url = None

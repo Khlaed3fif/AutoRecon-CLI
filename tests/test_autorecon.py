@@ -464,7 +464,8 @@ class TestReportGeneration(unittest.TestCase):
         self.assertNotIn("<script>alert(1)</script>", page)
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", page)
         for section in ("1. Subdomain Enumeration", "2. TCP Port Scan", "3. HTTP Security Headers",
-                        "4. SSL/TLS &amp; DNS Email Security", "5. Sensitive Path &amp; Directory Discovery"):
+                        "4. WAF/CDN &amp; Technology Fingerprinting",
+                        "5. SSL/TLS &amp; DNS Email Security", "6. Sensitive Path &amp; Directory Discovery"):
             self.assertIn(section, page)
         self.assertNotIn("<script src", page)
         self.assertNotIn('<link rel="stylesheet"', page)

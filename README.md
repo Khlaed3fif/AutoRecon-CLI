@@ -2,9 +2,9 @@
 
 **Automated reconnaissance and web security auditing from a single command.**
 
-AutoRecon-CLI maps a target's attack surface in five stages: subdomains, open ports and service banners, HTTP security headers, TLS certificate plus SPF/DMARC email security, and exposed sensitive files. You get a color-coded terminal report and a JSON, CSV or self-contained HTML export.
+AutoRecon-CLI maps a target's attack surface in six stages: subdomains, open ports and service banners, HTTP security headers, passive WAF/CDN and technology fingerprinting, TLS certificate plus SPF/DMARC email security, and exposed sensitive files. You get a color-coded terminal report and a JSON, CSV or self-contained HTML export.
 
-[![Version](https://img.shields.io/badge/version-1.3.1-blue.svg)](https://github.com/Khlaed3fif/AutoRecon-CLI)
+[![Version](https://img.shields.io/badge/version-1.4.0-blue.svg)](https://github.com/Khlaed3fif/AutoRecon-CLI)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB.svg?logo=python&logoColor=white)](https://www.python.org/)
 
@@ -52,14 +52,26 @@ AutoRecon-CLI maps a target's attack surface in five stages: subdomains, open po
 ### 3. HTTP Security Header Audit
 Fetches the site over HTTPS (HTTP fallback; invalid certificates are tolerated and reported) and checks `Strict-Transport-Security`, `Content-Security-Policy`, `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy` and `Permissions-Policy`. Each missing header is rated, and the result is a score out of 6.
 
-### 4. SSL/TLS Certificate and DNS Email Security
+### 4. WAF/CDN and Technology Fingerprinting
+- **Passive, no extra traffic:** uses only the headers and `Set-Cookie` names of the final response that the header audit already fetched. No new requests are sent and the body is never read.
+- **WAF/CDN detection:** Cloudflare, Akamai, AWS CloudFront, AWS WAF, Imperva Incapsula, Sucuri, F5 BIG-IP, Fastly, Azure Front Door, Barracuda and ModSecurity. ModSecurity is identified only from a `Server` string that anyone can set, so its confidence is capped at Medium.
+- **Technology detection:**
+  - web and app servers from `Server` / `X-Powered-By` (nginx, OpenResty, Apache, Microsoft IIS, LiteSpeed, Caddy, Gunicorn, Werkzeug, Kestrel, Jetty, Envoy) and languages/frameworks such as PHP, Python, ASP.NET, Express and Next.js;
+  - `X-AspNet-Version` / `X-AspNetMvc-Version`, `X-Generator` (WordPress, Drupal, Joomla or any other generator), WordPress and Drupal hint headers, `Via` (Varnish, Squid) and `X-Runtime` (Ruby on Rails);
+  - session cookie names: PHP, Java, ASP.NET, Laravel, CodeIgniter, Django, Express, Rails and WordPress. `AWSALB` / `awselb` are reported as the technology **AWS ELB**.
+- **Confidence:** a strong indicator scores 2 points and a weak one 1. A total of 3 or more is **High**, 2 is **Medium** and 1 is **Low**. Every detection lists its evidence (the matching header or cookie name).
+- **Version disclosure:** a version number in `Server`, `X-Powered-By`, `X-AspNet-Version`, `X-AspNetMvc-Version` or `X-Generator` is reported as a Low finding.
+- **Cookie values are never stored** by this stage, only cookie names. Header values are cut to 512 characters before matching and evidence to 120, non-printable characters are stripped, and all patterns are anchored and ReDoS-safe.
+- Skip the stage with `--no-fingerprint`.
+
+### 5. SSL/TLS Certificate and DNS Email Security
 - Inspects the certificate on port 443: subject, issuer, expiry date, days remaining and TLS version. Status is **Valid**, **Expiring** (under 30 days), **Untrusted**, **Expired**, **Invalid** (malformed or out-of-range expiry date) or **Missing**. Expired and self-signed certificates are still decoded, so their details are reported.
 - Evaluates **SPF** (`v=spf1`, including `+all`, `~all`, `-all` and duplicate records) and **DMARC** (`p=none`, `quarantine`, `reject`), rating the policy that mail receivers actually apply (RFC 7489):
   - If a subdomain has no DMARC record, the parent domain's record is used, and its **`sp=`** (subdomain policy) tag takes precedence over `p=`. For example, parent `p=reject; sp=none` is reported as *Monitor only* for the subdomain.
   - **Partial** (Medium): `p=quarantine` or `p=reject` with `pct` below 100, so the policy covers only part of the spoofed mail (e.g. `pct=0` enforces nothing).
   - **Invalid** (Medium): more than one DMARC record. Receivers then ignore DMARC entirely.
 
-### 5. Sensitive Path and Directory Discovery
+### 6. Sensitive Path and Directory Discovery
 - Concurrently probes **~150 high-value paths** (25 threads): secrets and configs (`/.env`, `/.git/config`, `/web.config`…), admin panels (`/phpmyadmin`, `/manager/html`…), API docs (`/swagger.json`, `/actuator/env`…), backups and logs (`/backup.zip`, `/dump.sql`…), info-disclosure files (`/phpinfo.php`, `/server-status`…) and common directories.
 - **Soft-404 filtering:** two random non-existent paths set a baseline. Any response with the same status code and a body size within ±5% is discarded.
 - **Content signatures:** a 200 for a high-value file must look like the real thing (`[core]` in a Git config, `PK` for a ZIP, `CREATE TABLE` in a SQL dump), or it is downgraded to Info.
@@ -94,13 +106,15 @@ AutoRecon-CLI/
 │   ├── __init__.py           # Package exports and __version__
 │   ├── subdomains.py         # 4 passive sources, DNS brute-force, wildcard detection, A/CNAME + HTTP probing
 │   ├── port_scanner.py       # Threaded TCP connect scanner with 4-stage banner grabbing
-│   ├── headers_audit.py      # HTTP security header audit and scoring
+│   ├── headers_audit.py      # HTTP security header audit and scoring (also keeps Set-Cookie lines for fingerprinting)
+│   ├── fingerprint.py        # Passive WAF/CDN and technology fingerprinting from response headers and cookie names
 │   ├── ssl_dns_audit.py      # TLS certificate inspection, SPF and DMARC evaluation
 │   ├── path_scanner.py       # Sensitive path discovery with soft-404 filtering and severity rating
 │   └── http_utils.py         # Size- and time-bounded HTTP body reading shared by the scanners
 ├── tests/
 │   ├── test_autorecon.py     # Offline unit tests (unittest + unittest.mock, no network calls)
-│   └── test_security_fixes.py # Regression tests for hostile-target hardening (v1.3.1)
+│   ├── test_security_fixes.py # Regression tests for hostile-target hardening (v1.3.1)
+│   └── test_fingerprint.py   # WAF/CDN and technology fingerprinting tests (v1.4.0)
 ├── docs/
 │   └── screenshots/          # Images used in this README
 ├── requirements.txt          # Third-party dependencies
@@ -143,7 +157,7 @@ python autorecon.py -d <domain> [options]
 The examples below use only hosts that are published for security testing: [`scanme.nmap.org`](http://scanme.nmap.org) (provided by the Nmap project) and [`testphp.vulnweb.com`](http://testphp.vulnweb.com) (a deliberately vulnerable demo site from Acunetix).
 
 ```bash
-# Full five-stage recon with the default ports, saved as JSON
+# Full six-stage recon with the default ports, saved as JSON
 python autorecon.py -d scanme.nmap.org
 
 # Standalone HTML security report for selected ports
@@ -151,6 +165,9 @@ python autorecon.py -d testphp.vulnweb.com -p 21,22,80,443,8080 -o demo_report.h
 
 # Quick, quiet run: passive subdomain sources only, web ports only, CSV output
 python autorecon.py -d scanme.nmap.org --no-bruteforce -p 80,443 -o scanme.csv
+
+# Skip WAF/CDN and technology fingerprinting
+python autorecon.py -d scanme.nmap.org --no-fingerprint -o scanme.html
 
 # Wider port range with more threads; terminal shows only open ports
 python autorecon.py -d scanme.nmap.org -p 1-1024 -t 100 --skip-subdomains
@@ -179,6 +196,7 @@ Please be gentle with these public test hosts. Avoid aggressive thread counts an
 | `--skip-subdomains` | – | off | Skip the whole subdomain enumeration stage. |
 | `-w`, `--wordlist` | `WORDLIST` | built-in (112 names) | Custom wordlist for DNS brute-forcing: one prefix per line, `#` comments allowed. |
 | `--no-bruteforce` | – | off | Skip active DNS brute-forcing and use passive sources only. |
+| `--no-fingerprint` | – | off | Skip the WAF/CDN and technology fingerprinting stage (the HTML report shows "Skipped."). |
 | `--path-wordlist` | `PATH_WORDLIST` | built-in (~150 paths) | Custom wordlist for path discovery: one path per line (a leading `/` is added if missing). |
 | `--status-codes` | `STATUS_CODES` | `200,201,204,301,302,307,308,401,403,405,500` | HTTP status codes to report in path discovery. |
 | `-v`, `--version` | – | – | Print the version and exit. |
@@ -204,9 +222,9 @@ Please be gentle with these public test hosts. Avoid aggressive thread counts an
 
 | Format | Best for | Contents |
 |---|---|---|
-| **JSON** | Automation, archiving, diffing scans | The full nested result of every stage, including raw response headers, source status and the soft-404 baseline. |
-| **CSV** | Sorting and filtering in Excel | One finding per row: `category, target, item, status, severity, detail`. UTF-8 with BOM, so Excel opens it correctly. Cells that start with a formula character are prefixed with `'`. |
-| **HTML** | Sharing with people | A single dark-themed file with no external assets or JavaScript: summary cards, a Key Findings list, color-coded severity badges and a table for each of the five stages. |
+| **JSON** | Automation, archiving, diffing scans | The full nested result of every stage, including raw response headers, source status and the soft-404 baseline. Fingerprinting results are under the `fingerprint` key (`waf`, `technologies`, `disclosures`, `cookies`). |
+| **CSV** | Sorting and filtering in Excel | One finding per row: `category, target, item, status, severity, detail`. UTF-8 with BOM, so Excel opens it correctly. Cells that start with a formula character are prefixed with `'`. Fingerprinting adds the categories `waf`, `tech` and `disclosure`. |
+| **HTML** | Sharing with people | A single dark-themed file with no external assets or JavaScript: summary cards (including a **WAF / CDN** card), a Key Findings list, color-coded severity badges and a table for each of the six stages. Section 4 has separate WAF/CDN and Technologies tables with confidence badges. |
 
 ---
 
@@ -225,7 +243,9 @@ Please be gentle with these public test hosts. Avoid aggressive thread counts an
 | Missing `Referrer-Policy` / `Permissions-Policy` | 🔵 Low |
 | Certificate expiring within 30 days; SPF `~all`; DMARC `p=quarantine` | 🔵 Low |
 | Login pages, readmes/changelogs, HTTP 500, or a High/Medium path behind 401/403 | 🔵 Low |
+| Version number disclosed in `Server`, `X-Powered-By`, `X-AspNet-Version`, `X-AspNetMvc-Version` or `X-Generator` | 🔵 Low |
 | Other open ports, redirects, standard files (`robots.txt`, `sitemap.xml`) | ⚪ Info |
+| Detected WAF/CDN or technology (counted in the summary) | ⚪ Info |
 
 ---
 
@@ -239,13 +259,15 @@ Please be gentle with these public test hosts. Avoid aggressive thread counts an
 
 ![AutoRecon-CLI HTML report](docs/screenshots/html_report.png)
 
+> The screenshots were taken with v1.3.x and do not show the WAF/CDN and technology fingerprinting stage added in v1.4.0.
+
 > To add your own: run a scan, then save the screenshots as `docs/screenshots/cli_output.png` and `docs/screenshots/html_report.png`.
 
 ---
 
 ## Running the Tests
 
-The test suite has **76 tests** and uses only the standard library (`unittest` and `unittest.mock`). Every network call is mocked, so it runs offline in a couple of seconds.
+The test suite has **105 tests** and uses only the standard library (`unittest` and `unittest.mock`). Every network call is mocked, so it runs offline in a couple of seconds.
 
 ```bash
 python -m unittest discover -s tests -v
@@ -267,6 +289,12 @@ py -m unittest discover -s tests -v
   - decompression bombs and trickling responses;
   - DMARC `sp`/`pct`/duplicate handling;
   - dangling CNAMEs found by brute force.
+- `tests/test_fingerprint.py` (29 tests) covers:
+  - WAF/CDN and technology detection from headers and cookie names;
+  - confidence scoring and the ModSecurity Medium cap;
+  - version disclosure;
+  - hostile input (long values, non-printable characters, ReDoS-shaped strings);
+  - CSV and HTML output of the new stage (including escaping), and the `--no-fingerprint` flag.
 
 ---
 
@@ -276,11 +304,21 @@ py -m unittest discover -s tests -v
 - This is a TCP **connect** scan: it does not need elevated privileges, but the target's logs will record it. It does not replace a full scanner such as Nmap. UDP is not scanned.
 - Banner grabbing sends small probes (`HEAD /`, `PING`, blank lines). Silent ports take longer, because each probe waits up to the timeout.
 - Port scanning and subdomain resolution use IPv4.
+- Fingerprinting is passive and uses response headers only. Not detecting a WAF or CDN is not proof that none is in place, and headers and cookie names can be removed or spoofed by the server, so treat detections as hints, not facts.
 - The DMARC parent-domain fallback drops the first label, so it can be wrong for multi-part TLDs such as `co.uk`.
 
 ---
 
 ## Changelog
+
+**v1.4.0 – WAF/CDN and technology fingerprinting.**
+- New Stage 4: passive WAF/CDN and technology detection from the final response headers and `Set-Cookie` names already fetched by the header audit (no new requests, body never read). SSL/TLS & DNS is now Stage 5 and path discovery Stage 6.
+- Detects 11 WAF/CDN products and common web servers, frameworks, CMSs, caches and session cookies, each with High/Medium/Low confidence and evidence.
+- Version numbers in `Server`, `X-Powered-By`, `X-AspNet-Version`, `X-AspNetMvc-Version` and `X-Generator` are reported as Low "Version disclosure" findings.
+- New `--no-fingerprint` flag; new HTML "WAF / CDN" card and section; CSV categories `waf`, `tech`, `disclosure`; JSON key `fingerprint`.
+- The header audit now keeps each `Set-Cookie` line (up to 50) so cookie names survive.
+- Hardened against hostile headers: input truncation, non-printable stripping, ReDoS-safe patterns, escaped output.
+- 29 new tests (105 in total).
 
 **v1.3.1 – Security hardening.** Twelve robustness and security fixes for scanning hostile targets:
 - Per-stage error isolation: a failing stage no longer aborts the run or loses the report.
