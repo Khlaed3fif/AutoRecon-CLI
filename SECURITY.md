@@ -6,10 +6,10 @@ Only the latest minor release line of AutoRecon-CLI receives security fixes.
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 1.4.x   | :white_check_mark: |
-| < 1.4   | :x:                |
+| 1.5.x   | :white_check_mark: |
+| < 1.5   | :x:                |
 
-If you are on an older version, upgrade to the latest `1.4.x` release before reporting an issue.
+If you are on an older version, upgrade to the latest `1.5.x` release before reporting an issue.
 
 ## Reporting a Vulnerability
 

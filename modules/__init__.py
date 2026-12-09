@@ -11,6 +11,7 @@ from .headers_audit import audit_headers, SECURITY_HEADERS
 from .ssl_dns_audit import audit_ssl_dns
 from .path_scanner import scan_paths, SENSITIVE_PATHS
 from .fingerprint import fingerprint, WAF_SIGNATURES, TECH_SIGNATURES
+from .js_discovery import discover_js
 
 __all__ = [
     "enumerate_subdomains",
@@ -24,6 +25,7 @@ __all__ = [
     "fingerprint",
     "WAF_SIGNATURES",
     "TECH_SIGNATURES",
+    "discover_js",
 ]
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"

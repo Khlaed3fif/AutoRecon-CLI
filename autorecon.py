@@ -38,9 +38,10 @@ except ImportError:  # pragma: no cover - friendly message instead of a tracebac
     sys.stderr.write("Missing dependency 'rich'. Run: pip install -r requirements.txt\n")
     sys.exit(1)
 
-from modules import (SECURITY_HEADERS, audit_headers, audit_ssl_dns, enumerate_subdomains,
-                     fingerprint, parse_ports, scan_paths, scan_ports)
+from modules import (SECURITY_HEADERS, audit_headers, audit_ssl_dns, discover_js,
+                     enumerate_subdomains, fingerprint, parse_ports, scan_paths, scan_ports)
 from modules import __version__
+from modules.js_discovery import empty_result as _empty_js
 from modules.path_scanner import DEFAULT_STATUS_CODES, human_size
 from modules.port_scanner import DEFAULT_PORTS, DEFAULT_TIMEOUT
 
@@ -141,8 +142,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="autorecon",
         description=("AutoRecon-CLI: subdomain enumeration, TCP port scanning with banner\n"
                      "grabbing, HTTP security header auditing, passive WAF/CDN and technology\n"
-                     "fingerprinting, SSL/TLS + DNS email security checks and sensitive path\n"
-                     "discovery. For authorized testing only.\n\n"
+                     "fingerprinting, SSL/TLS + DNS email security checks, sensitive path\n"
+                     "discovery and JS endpoint discovery. For authorized testing only.\n\n"
                      + CREDIT),
         epilog="Example: python autorecon.py -d scanme.nmap.org -p 22,80,443 -o report.html",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -175,6 +176,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--status-codes", type=status_code_list, default=list(DEFAULT_STATUS_CODES),
                         help="HTTP status codes to report in path discovery (default: "
                              + ",".join(map(str, DEFAULT_STATUS_CODES)) + ")")
+    parser.add_argument("--no-js", action="store_true",
+                        help="skip JS & endpoint discovery (no JavaScript files are downloaded)")
     parser.add_argument("-v", "--version", action="version", version=f"%(prog)s {__version__}")
     return parser
 
@@ -546,6 +549,102 @@ def run_path_scan(domain: str, base_url: str = None, wordlist: str = None,
     return result
 
 
+# Endpoint rows printed in the terminal; the HTML/JSON/CSV reports keep all of them.
+JS_TERMINAL_ROWS = 40
+
+
+def run_js_discovery(domain: str, headers_result: Dict[str, object]) -> Dict[str, object]:
+    """
+    Stage 7: same-site JavaScript bundles -> endpoints, WebSockets, public keys.
+
+    Starts from the scheme that worked for the header audit and stays on the
+    target domain and its subdomains.
+    """
+    console.rule("[bold blue]7. JS & Endpoint Discovery")
+    headers_result = headers_result or {}
+    if headers_result.get("status_code") is None or not headers_result.get("url"):
+        result = _empty_js("No HTTP response to start from (header audit failed)")
+        console.print(f"[yellow]⚠ {_m(result['error'])}[/yellow]")
+        return result
+    base_url = headers_result["url"].split("://", 1)[0] + "://" + domain
+
+    with Progress(SpinnerColumn(), TextColumn("[cyan]Fetching JavaScript"), BarColumn(),
+                  TextColumn("{task.completed} file(s)"), TimeElapsedColumn(),
+                  console=console, transient=True) as progress:
+        task = progress.add_task("js", total=None)
+        result = discover_js(domain, base_url, on_progress=lambda: progress.advance(task))
+
+    if result["error"]:
+        console.print(f"[red]✘ {_m(result['error'])}[/red]")
+        return result
+
+    limits = result["limits"]
+    console.print(f"Page: [bold]{_m(result['page_url'])}[/bold] - {len(result['scripts'])} same-site "
+                  f"script(s) fetched (max {limits['max_files']}, "
+                  f"{human_size(limits['max_bytes'])} each), "
+                  f"{result['external_scripts']} third-party script(s) skipped")
+    if result["capped"]:
+        console.print(f"[yellow]⚠ More than {limits['max_files']} scripts referenced; "
+                      "only the first ones were fetched.[/yellow]")
+    if result["time_budget_hit"]:
+        console.print("[yellow]⚠ Time budget reached; remaining scripts were not fetched.[/yellow]")
+
+    if result["scripts"]:
+        table = Table(box=box.ROUNDED, header_style="bold magenta", title="JavaScript files",
+                      title_style="bold")
+        table.add_column("File", overflow="fold", max_width=60)
+        table.add_column("Status", no_wrap=True)
+        table.add_column("Size", justify="right", no_wrap=True)
+        table.add_column("Endpoints", justify="right")
+        table.add_column("Keys", justify="right")
+        for rec in result["scripts"]:
+            if rec["error"]:
+                status = f"[magenta]{_m(rec['error'])}[/magenta]"
+            else:
+                style = _http_style(rec["status_code"])
+                status = f"[{style}]{_m(rec['status_code'])}[/{style}]"
+            size = human_size(rec["size"]) + (" (cut)" if rec["truncated"] else "")
+            table.add_row(_m(rec["url"]), status, _m(size), str(rec["endpoints"]), str(rec["keys"]))
+        console.print(table)
+    else:
+        console.print("[dim]No same-site <script src> found on the main page.[/dim]")
+
+    endpoints = result["endpoints"]
+    if endpoints:
+        table = Table(box=box.ROUNDED, header_style="bold magenta", title="Endpoints",
+                      title_style="bold")
+        table.add_column("Type", no_wrap=True)
+        table.add_column("Endpoint", overflow="fold", max_width=70)
+        table.add_column("Scope", no_wrap=True)
+        for rec in endpoints[:JS_TERMINAL_ROWS]:
+            table.add_row(_m(rec["kind"]), _m(rec["value"]), _m(rec["scope"]))
+        console.print(table)
+        if len(endpoints) > JS_TERMINAL_ROWS:
+            console.print(f"[dim]... {len(endpoints) - JS_TERMINAL_ROWS} more endpoint(s) "
+                          "in the saved report.[/dim]")
+    elif result["scripts"]:
+        console.print("[dim]No endpoints found in the fetched scripts.[/dim]")
+
+    if result["keys"]:
+        table = Table(box=box.ROUNDED, header_style="bold magenta", title="Public keys / identifiers",
+                      title_style="bold")
+        table.add_column("Type", style="bold")
+        table.add_column("Value (masked)", no_wrap=True)
+        table.add_column("Severity", justify="center")
+        table.add_column("Note", overflow="fold", max_width=50)
+        for rec in result["keys"]:
+            sstyle = SEVERITY_STYLES.get(rec["severity"], "white")
+            table.add_row(_m(rec["type"]), _m(rec["value"]),
+                          f"[{sstyle}]{_m(rec['severity'])}[/{sstyle}]", _m(rec["note"]))
+        console.print(table)
+
+    kinds = {k: sum(e["kind"] == k for e in endpoints) for k in ("http", "websocket", "route")}
+    console.print(f"[bold]{len(endpoints)} endpoint(s)[/bold]: {kinds['http']} URL, "
+                  f"{kinds['websocket']} WebSocket, {kinds['route']} route; "
+                  f"[bold]{len(result['keys'])} key(s)[/bold]")
+    return result
+
+
 # --------------------------------------------------------------------------- #
 # Export
 # --------------------------------------------------------------------------- #
@@ -599,6 +698,11 @@ def collect_findings(report: Dict[str, object]) -> List[Dict[str, str]]:
     for rec in paths.get("findings", []):
         findings.append({"stage": "Paths", "item": rec["path"], "severity": rec["severity"],
                          "detail": f"{rec['status_text']}: {rec['risk_note']}"})
+    # Endpoints are inventory, not issues; only keys are rated. Pre-1.5.0 reports lack the key.
+    js = report.get("js_discovery") or {}
+    for rec in js.get("keys") or []:
+        findings.append({"stage": "JS", "item": f"{rec['type']} {rec['value']}",
+                         "severity": rec["severity"], "detail": f"{rec['note']} (in {rec['file']})"})
     return findings
 
 
@@ -665,6 +769,19 @@ def export_csv(report: Dict[str, object], path: str) -> None:
                      "status": rec["status_text"], "severity": rec["severity"],
                      "detail": f"size={rec['size_human']}; type={rec['content_type']}; "
                                f"response={rec['response_detail']}; risk={rec['risk_note']}"})
+
+    js = report.get("js_discovery") or {}
+    for rec in js.get("scripts") or []:
+        rows.append({"category": "js_file", "target": js.get("page_url") or domain, "item": rec["url"],
+                     "status": rec["error"] or rec["status_code"], "severity": "",
+                     "detail": f"size={rec['size']}; truncated={rec['truncated']}; "
+                               f"endpoints={rec['endpoints']}; keys={rec['keys']}"})
+    for rec in js.get("endpoints") or []:
+        rows.append({"category": "endpoint", "target": rec["file"], "item": rec["value"],
+                     "status": rec["kind"], "severity": "", "detail": f"scope={rec['scope']}"})
+    for rec in js.get("keys") or []:
+        rows.append({"category": "js_key", "target": rec["file"], "item": rec["type"],
+                     "status": rec["value"], "severity": rec["severity"], "detail": rec["note"]})
 
     # utf-8-sig so Excel opens the file with the right encoding.
     with open(path, "w", newline="", encoding="utf-8-sig") as fh:
@@ -786,6 +903,8 @@ def build_html_report(report: Dict[str, object]) -> str:
     fp = report.get("fingerprint") or {}
     fp_ran = bool(fp) and not fp.get("skipped") and not fp.get("error")
     waf_list = fp.get("waf") or []
+    js = report.get("js_discovery") or {}
+    js_ran = bool(js) and not js.get("skipped") and not js.get("error")
 
     cards = [
         (len(scan.get("open_ports", [])), "Open ports", ""),
@@ -794,6 +913,7 @@ def build_html_report(report: Dict[str, object]) -> str:
         (hdrs.get("score") or "–", "Header score", ""),
         ((waf_list[0]["name"] if waf_list else "None") if fp_ran else "–", "WAF / CDN", ""),
         ((sd.get("ssl") or {}).get("status", "–"), "TLS certificate", ""),
+        (len(js.get("endpoints") or []) if js_ran else "–", "JS endpoints", ""),
         (sev_counts["High"], "High", "high"),
         (sev_counts["Medium"], "Medium", "medium"),
         (sev_counts["Low"], "Low", "low"),
@@ -993,6 +1113,49 @@ def build_html_report(report: Dict[str, object]) -> str:
                              f"{len(paths.get('results', []))} discovered, "
                              f"{len(paths.get('findings', []))} rated", body))
 
+    # 7. JS & endpoints
+    if not js:
+        body = '<div class="empty">Not run.</div>'
+    elif js.get("skipped"):
+        body = '<div class="empty">Skipped.</div>'
+    elif js.get("error"):
+        body = f'<div class="err">{_e(js["error"])}</div>'
+    else:
+        limits = js.get("limits") or {}
+        meta = (f'{_e(js.get("page_url"))} &middot; {len(js.get("scripts") or [])} same-site script(s) '
+                f'fetched (max {_e(limits.get("max_files"))}, '
+                f'{_e(human_size(limits.get("max_bytes") or 0))} each) &middot; '
+                f'{_e(js.get("external_scripts", 0))} third-party script(s) skipped')
+        if js.get("capped"):
+            meta += "<br>More scripts were referenced than the file limit allows."
+        if js.get("time_budget_hit"):
+            meta += "<br>Time budget reached; remaining scripts were not fetched."
+        file_rows = []
+        for r in js.get("scripts") or []:
+            status = (f'<span class="muted">{_e(r["error"])}</span>' if r["error"]
+                      else _e(r["status_code"]))
+            size = human_size(r["size"]) + (" (truncated)" if r["truncated"] else "")
+            file_rows.append([f'<span class="mono">{_e(r["url"])}</span>', status,
+                              f'<span class="nw">{_e(size)}</span>', _e(r["endpoints"]), _e(r["keys"])])
+        ep_rows = [[_e(r["kind"]), f'<span class="mono">{_e(r["value"])}</span>', _e(r["scope"]),
+                    f'<span class="mono muted">{_e(r["file"])}</span>']
+                   for r in js.get("endpoints") or []]
+        key_rows = [[f"<b>{_e(r['type'])}</b>", f'<span class="mono">{_e(r["value"])}</span>',
+                     _badge(r["severity"]), _e(r["note"]),
+                     f'<span class="mono muted">{_e(r["file"])}</span>']
+                    for r in js.get("keys") or []]
+        body = (f'<div class="sub">{meta}</div>'
+                + _table(["JavaScript file", "Status", "Size", "Endpoints", "Keys"], file_rows,
+                         "No same-site <script src> found on the main page.")
+                + _table(["Type", "Endpoint", "Scope", "Found in"], ep_rows,
+                         "No endpoints found in the fetched scripts.")
+                + _table(["Key / identifier", "Value (masked)", "Severity", "Note", "Found in"],
+                         key_rows, "No public keys or identifiers found."))
+    sections.append(_section("7. JS & Endpoint Discovery",
+                             (f"{len(js.get('endpoints') or [])} endpoint(s), "
+                              f"{len(js.get('keys') or [])} key(s)") if js_ran else "passive",
+                             body))
+
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1090,6 +1253,7 @@ def main() -> int:
         "fingerprint": None,
         "ssl_dns": None,
         "path_scan": None,
+        "js_discovery": None,
     }
 
     try:
@@ -1116,6 +1280,11 @@ def main() -> int:
         report["path_scan"] = run_stage("Path scan", run_path_scan, args.domain, base_url,
                                         wordlist=args.path_wordlist,
                                         status_codes=args.status_codes)
+        if args.no_js:
+            console.print("[dim]JS & endpoint discovery skipped (--no-js).[/dim]")
+            report["js_discovery"] = _empty_js(skipped=True)
+        else:
+            report["js_discovery"] = run_stage("JS discovery", run_js_discovery, args.domain, headers)
     except KeyboardInterrupt:
         console.print("\n[yellow]Interrupted by user - saving partial results.[/yellow]")
 

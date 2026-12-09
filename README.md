@@ -2,9 +2,9 @@
 
 **Automated reconnaissance and web security auditing from a single command.**
 
-AutoRecon-CLI maps a target's attack surface in six stages: subdomains, open ports and service banners, HTTP security headers, passive WAF/CDN and technology fingerprinting, TLS certificate plus SPF/DMARC email security, and exposed sensitive files. You get a color-coded terminal report and a JSON, CSV or self-contained HTML export.
+AutoRecon-CLI maps a target's attack surface in seven stages: subdomains, open ports and service banners, HTTP security headers, passive WAF/CDN and technology fingerprinting, TLS certificate plus SPF/DMARC email security, exposed sensitive files, and API endpoints and public keys found in the site's JavaScript. You get a color-coded terminal report and a JSON, CSV or self-contained HTML export.
 
-[![Version](https://img.shields.io/badge/version-1.4.0-blue.svg)](https://github.com/Khlaed3fif/AutoRecon-CLI)
+[![Version](https://img.shields.io/badge/version-1.5.0-blue.svg)](https://github.com/Khlaed3fif/AutoRecon-CLI)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB.svg?logo=python&logoColor=white)](https://www.python.org/)
 
@@ -85,6 +85,23 @@ Fetches the site over HTTPS (HTTP fallback; invalid certificates are tolerated a
   | `Authorization: Bearer eyJhbGci…` | `Authorization:***` |
   | `mysql -uroot -pS3cret` (e.g. `.bash_history`) | `(content redacted)` |
 
+### 7. JS and Endpoint Discovery
+- **Finds the site's own scripts:** fetches the main page once and parses it with the standard library's `html.parser`. Every `<script src>` and `<link rel="modulepreload">` is resolved against the page URL (or its `<base href>`), so `/assets/index-a1b2.js`, `./chunk.js` and `//cdn.example.com/x.js` all work.
+- **Stays in scope:** only scripts on the target domain or its subdomains are downloaded. Third-party scripts (analytics, public CDNs) are counted but not fetched, `data:` and `javascript:` sources are ignored, and a redirect that leaves the target is not followed.
+- **Safe limits:** at most **15 scripts** per target, at most **3 MB** of decoded content per file (larger files are cut and marked *truncated*), a request timeout, a read deadline per file and a total time budget for the stage. A file that fails or times out is recorded and the stage carries on.
+- **Extracts, with bounded ReDoS-safe patterns:**
+  - absolute `http`, `https`, `ws` and `wss` URLs, labelled *same-site* or *third-party*. Documentation, spec and font hosts such as `w3.org`, `svelte.dev`, `schema.org`, `reactjs.org` and `fonts.googleapis.com` are filtered out;
+  - quoted relative API routes: `/api/…`, `/v1/…`, `/graphql`, `/rest/…`, `/auth/…`, `/oauth/…`, `/admin/…`, `/internal/…`;
+  - public keys and identifiers. **Keys are masked** (`AKIA****MPLE`) everywhere; the full value is never stored:
+
+    | Key | Severity |
+    |---|---|
+    | AWS access key ID (`AKIA…` / `ASIA…`) | 🟡 Medium |
+    | Google / Firebase API key (`AIza…`) | 🔵 Low |
+    | Cloudflare Turnstile sitekey (`0x4AAAA…`) | ⚪ Info |
+    | reCAPTCHA sitekey (`6L…`) | ⚪ Info |
+- Endpoints are an inventory, not findings, so they do not change the severity counts. Skip the stage with `--no-js`.
+
 ### Engineering
 - Concurrency throughout (`ThreadPoolExecutor`) for I/O-bound work.
 - Graceful degradation: network failures are caught and reported, and the scan continues. Each stage is also isolated, so an unexpected error in one stage is recorded in the report and the remaining stages still run. `Ctrl+C` saves partial results.
@@ -110,11 +127,13 @@ AutoRecon-CLI/
 │   ├── fingerprint.py        # Passive WAF/CDN and technology fingerprinting from response headers and cookie names
 │   ├── ssl_dns_audit.py      # TLS certificate inspection, SPF and DMARC evaluation
 │   ├── path_scanner.py       # Sensitive path discovery with soft-404 filtering and severity rating
+│   ├── js_discovery.py       # Same-site JavaScript download, endpoint/WebSocket/route and public-key extraction
 │   └── http_utils.py         # Size- and time-bounded HTTP body reading shared by the scanners
 ├── tests/
 │   ├── test_autorecon.py     # Offline unit tests (unittest + unittest.mock, no network calls)
 │   ├── test_security_fixes.py # Regression tests for hostile-target hardening (v1.3.1)
-│   └── test_fingerprint.py   # WAF/CDN and technology fingerprinting tests (v1.4.0)
+│   ├── test_fingerprint.py   # WAF/CDN and technology fingerprinting tests (v1.4.0)
+│   └── test_js_discovery.py  # JS and endpoint discovery tests (v1.5.0)
 ├── docs/
 │   └── screenshots/          # Images used in this README
 ├── requirements.txt          # Third-party dependencies
@@ -157,7 +176,7 @@ python autorecon.py -d <domain> [options]
 The examples below use only hosts that are published for security testing: [`scanme.nmap.org`](http://scanme.nmap.org) (provided by the Nmap project) and [`testphp.vulnweb.com`](http://testphp.vulnweb.com) (a deliberately vulnerable demo site from Acunetix).
 
 ```bash
-# Full six-stage recon with the default ports, saved as JSON
+# Full seven-stage recon with the default ports, saved as JSON
 python autorecon.py -d scanme.nmap.org
 
 # Standalone HTML security report for selected ports
@@ -168,6 +187,9 @@ python autorecon.py -d scanme.nmap.org --no-bruteforce -p 80,443 -o scanme.csv
 
 # Skip WAF/CDN and technology fingerprinting
 python autorecon.py -d scanme.nmap.org --no-fingerprint -o scanme.html
+
+# Skip JS and endpoint discovery (no JavaScript files are downloaded)
+python autorecon.py -d scanme.nmap.org --no-js -o scanme.html
 
 # Wider port range with more threads; terminal shows only open ports
 python autorecon.py -d scanme.nmap.org -p 1-1024 -t 100 --skip-subdomains
@@ -199,6 +221,7 @@ Please be gentle with these public test hosts. Avoid aggressive thread counts an
 | `--no-fingerprint` | – | off | Skip the WAF/CDN and technology fingerprinting stage (the HTML report shows "Skipped."). |
 | `--path-wordlist` | `PATH_WORDLIST` | built-in (~150 paths) | Custom wordlist for path discovery: one path per line (a leading `/` is added if missing). |
 | `--status-codes` | `STATUS_CODES` | `200,201,204,301,302,307,308,401,403,405,500` | HTTP status codes to report in path discovery. |
+| `--no-js` | – | off | Skip the JS and endpoint discovery stage (the HTML report shows "Skipped."). |
 | `-v`, `--version` | – | – | Print the version and exit. |
 | `-h`, `--help` | – | – | Show the help message and exit. |
 
@@ -208,13 +231,15 @@ Please be gentle with these public test hosts. Avoid aggressive thread counts an
 - subdomain HTTP probe 3 s;
 - header audit 10 s;
 - TLS/DNS checks 5 s;
-- each path request 8 s.
+- each path request 8 s;
+- JS discovery 10 s per request.
 
 **Total deadlines:**
 - path response body 15 s;
 - subdomain probe body 10 s;
 - header-audit redirect chain 30 s;
-- port HTTP banner probe 8 s.
+- port HTTP banner probe 8 s;
+- JS discovery: 20 s per file body, 120 s for all script downloads.
 
 ---
 
@@ -222,9 +247,9 @@ Please be gentle with these public test hosts. Avoid aggressive thread counts an
 
 | Format | Best for | Contents |
 |---|---|---|
-| **JSON** | Automation, archiving, diffing scans | The full nested result of every stage, including raw response headers, source status and the soft-404 baseline. Fingerprinting results are under the `fingerprint` key (`waf`, `technologies`, `disclosures`, `cookies`). |
-| **CSV** | Sorting and filtering in Excel | One finding per row: `category, target, item, status, severity, detail`. UTF-8 with BOM, so Excel opens it correctly. Cells that start with a formula character are prefixed with `'`. Fingerprinting adds the categories `waf`, `tech` and `disclosure`. |
-| **HTML** | Sharing with people | A single dark-themed file with no external assets or JavaScript: summary cards (including a **WAF / CDN** card), a Key Findings list, color-coded severity badges and a table for each of the six stages. Section 4 has separate WAF/CDN and Technologies tables with confidence badges. |
+| **JSON** | Automation, archiving, diffing scans | The full nested result of every stage, including raw response headers, source status and the soft-404 baseline. Fingerprinting results are under the `fingerprint` key (`waf`, `technologies`, `disclosures`, `cookies`), and JS discovery under `js_discovery` (`scripts`, `endpoints`, `keys`). |
+| **CSV** | Sorting and filtering in Excel | One finding per row: `category, target, item, status, severity, detail`. UTF-8 with BOM, so Excel opens it correctly. Cells that start with a formula character are prefixed with `'`. Fingerprinting adds the categories `waf`, `tech` and `disclosure`; JS discovery adds `js_file`, `endpoint` and `js_key`. |
+| **HTML** | Sharing with people | A single dark-themed file with no external assets or JavaScript: summary cards (including **WAF / CDN** and **JS endpoints** cards), a Key Findings list, color-coded severity badges and a table for each of the seven stages. Section 4 has separate WAF/CDN and Technologies tables with confidence badges; Section 7 lists the JavaScript files, endpoints and masked keys. |
 
 ---
 
@@ -240,12 +265,15 @@ Please be gentle with these public test hosts. Avoid aggressive thread counts an
 | Untrusted, missing or invalid-date certificate; SPF missing/neutral; DMARC missing, `p=none`, Partial (`pct` < 100) or Invalid (multiple records) | 🟡 Medium |
 | Exposed admin panels, API docs, logs, `phpinfo`, `server-status` | 🟡 Medium |
 | FTP, RDP, VNC or database port open; dangling CNAME | 🟡 Medium |
+| AWS access key ID in a same-site JavaScript file | 🟡 Medium |
 | Missing `Referrer-Policy` / `Permissions-Policy` | 🔵 Low |
 | Certificate expiring within 30 days; SPF `~all`; DMARC `p=quarantine` | 🔵 Low |
 | Login pages, readmes/changelogs, HTTP 500, or a High/Medium path behind 401/403 | 🔵 Low |
+| Google / Firebase API key in JavaScript | 🔵 Low |
 | Version number disclosed in `Server`, `X-Powered-By`, `X-AspNet-Version`, `X-AspNetMvc-Version` or `X-Generator` | 🔵 Low |
 | Other open ports, redirects, standard files (`robots.txt`, `sitemap.xml`) | ⚪ Info |
 | Detected WAF/CDN or technology (counted in the summary) | ⚪ Info |
+| Turnstile or reCAPTCHA sitekey in JavaScript (public by design) | ⚪ Info |
 
 ---
 
@@ -259,7 +287,7 @@ Please be gentle with these public test hosts. Avoid aggressive thread counts an
 
 ![AutoRecon-CLI HTML report](docs/screenshots/html_report.png)
 
-> The screenshots were taken with v1.3.x and do not show the WAF/CDN and technology fingerprinting stage added in v1.4.0.
+> The screenshots were taken with v1.3.x and do not show the fingerprinting stage (v1.4.0) or the JS and endpoint discovery stage (v1.5.0).
 
 > To add your own: run a scan, then save the screenshots as `docs/screenshots/cli_output.png` and `docs/screenshots/html_report.png`.
 
@@ -267,7 +295,7 @@ Please be gentle with these public test hosts. Avoid aggressive thread counts an
 
 ## Running the Tests
 
-The test suite has **105 tests** and uses only the standard library (`unittest` and `unittest.mock`). Every network call is mocked, so it runs offline in a couple of seconds.
+The test suite has **143 tests** and uses only the standard library (`unittest` and `unittest.mock`). Every network call is mocked, so it runs offline in a couple of seconds.
 
 ```bash
 python -m unittest discover -s tests -v
@@ -295,6 +323,12 @@ py -m unittest discover -s tests -v
   - version disclosure;
   - hostile input (long values, non-printable characters, ReDoS-shaped strings);
   - CSV and HTML output of the new stage (including escaping), and the `--no-fingerprint` flag.
+- `tests/test_js_discovery.py` (38 tests) covers:
+  - script URL extraction: relative, `./`, protocol-relative and `<base href>` resolution, third-party and look-alike hosts, `data:` sources, the 15-file limit;
+  - endpoint patterns: HTTP and WebSocket URLs, relative API routes, noise-domain filtering, deduplication and caps, ReDoS-shaped input;
+  - key detection, boundaries and masking (raw values never stored);
+  - fetching: the 3 MB cap, endless and gzip-bomb bodies, slow-body deadline, timeouts, in-scope and out-of-scope redirects, redirect loops;
+  - the whole stage with mocked responses, and its terminal, CSV and HTML output (escaping, formula neutralisation, `--no-js`).
 
 ---
 
@@ -304,12 +338,20 @@ py -m unittest discover -s tests -v
 - This is a TCP **connect** scan: it does not need elevated privileges, but the target's logs will record it. It does not replace a full scanner such as Nmap. UDP is not scanned.
 - Banner grabbing sends small probes (`HEAD /`, `PING`, blank lines). Silent ports take longer, because each probe waits up to the timeout.
 - Port scanning and subdomain resolution use IPv4.
+- JS discovery reads only the scripts referenced by the main page; code loaded later at runtime (lazy chunks, scripts injected by other scripts) is not followed. Found endpoints are leads for manual review: the stage does not call them.
 - Fingerprinting is passive and uses response headers only. Not detecting a WAF or CDN is not proof that none is in place, and headers and cookie names can be removed or spoofed by the server, so treat detections as hints, not facts.
 - The DMARC parent-domain fallback drops the first label, so it can be wrong for multi-part TLDs such as `co.uk`.
 
 ---
 
 ## Changelog
+
+**v1.5.0 – JS and endpoint discovery.**
+- New Stage 7: downloads the site's own JavaScript (up to 15 files, 3 MB each, with timeouts and a stage time budget) and extracts HTTP and WebSocket URLs, relative API routes and public keys or sitekeys.
+- Script discovery uses the standard library (`html.parser`, `urllib.parse`) and skips third-party scripts; redirects that leave the target are not followed.
+- Keys are masked before they are stored; AWS key IDs are rated Medium and Google/Firebase keys Low.
+- New `--no-js` flag; new HTML "JS endpoints" card and section; CSV categories `js_file`, `endpoint`, `js_key`; JSON key `js_discovery`.
+- 38 new tests (143 in total).
 
 **v1.4.0 – WAF/CDN and technology fingerprinting.**
 - New Stage 4: passive WAF/CDN and technology detection from the final response headers and `Set-Cookie` names already fetched by the header audit (no new requests, body never read). SSL/TLS & DNS is now Stage 5 and path discovery Stage 6.
